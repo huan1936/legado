@@ -62,10 +62,19 @@ internal data class BoundManualSelection(
 internal fun resolveBoundManualSelection(
     previous: BoundManualSelection?,
     currentUrl: String,
+    isBlacklisted: Boolean = false,
 ): BoundManualSelection? {
     val currentNormalized = BookSourceUrlNormalizer.normalize(currentUrl)
     if (previous == null || previous.normalizedUrl.isEmpty() || currentNormalized.isEmpty()) {
         return null
+    }
+    // 手动取消勾选或目标不在黑名单内时，编辑/替换 URL 仍保留原手动选择状态（与上游交互一致）；
+    // 仅当原为手动勾选且 URL 变更后命中黑名单时丢弃旧勾选，防止绕过黑名单拦截。
+    if (!previous.selected || !isBlacklisted) {
+        return BoundManualSelection(
+            normalizedUrl = currentNormalized,
+            selected = previous.selected,
+        )
     }
     return previous.takeIf { it.normalizedUrl == currentNormalized }
 }
@@ -404,15 +413,16 @@ class ImportBookSourceViewModel(app: Application) : BaseViewModel(app) {
             blacklistReasons.clear()
             manualSelections.clear()
             comparisons.forEachIndexed { index, (localSource, status, blacklistEntry) ->
+                val isBlacklisted = blacklistEntry != null
                 val boundManualSelection = if (preserveManualSelections) {
                     resolveBoundManualSelection(
                         previous = savedManualSelections.getOrNull(index),
                         currentUrl = allSources[index].bookSourceUrl,
+                        isBlacklisted = isBlacklisted,
                     )
                 } else {
                     null
                 }
-                val isBlacklisted = blacklistEntry != null
                 checkSources.add(localSource)
                 blacklistedStatus.add(isBlacklisted)
                 blacklistReasons.add(
@@ -495,6 +505,7 @@ class ImportBookSourceViewModel(app: Application) : BaseViewModel(app) {
             val boundManualSelection = resolveBoundManualSelection(
                 previous = manualSelections.getOrNull(index),
                 currentUrl = allSources[index].bookSourceUrl,
+                isBlacklisted = isBlacklisted,
             )
             if (index in manualSelections.indices) {
                 manualSelections[index] = boundManualSelection

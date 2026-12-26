@@ -128,37 +128,103 @@ class ImportBookSourceBlacklistTest {
             selected = true,
         )
         // 规则替换或编辑把 A 的地址改成黑名单 B 后，旧勾选不得沿用到 B
-        val afterRewriteToB = resolveBoundManualSelection(
+        val afterRewriteToBlacklistedB = resolveBoundManualSelection(
             previous = selectedA,
             currentUrl = "https://source-b.example/",
+            isBlacklisted = true,
         )
-        assertNull(afterRewriteToB)
+        assertNull(afterRewriteToBlacklistedB)
         assertFalse(
             resolveImportSourceSelection(
                 status = ImportBookSourceStatus(isNew = true, isUpdate = false),
-                manualSelection = afterRewriteToB?.selected,
+                manualSelection = afterRewriteToBlacklistedB?.selected,
                 selectExisting = false,
                 isBlacklisted = true,
             )
         )
 
-        // 规范化 URL 等价（大小写或尾斜杠变化）时仍保留原有手动勾选
-        val equivalentA = resolveBoundManualSelection(
+        // 规范化 URL 等价（大小写或尾斜杠变化）且原为手动勾选恢复时，黑名单项仍保留原有手动勾选
+        val equivalentBlacklistedA = resolveBoundManualSelection(
             previous = selectedA,
             currentUrl = "  HTTPS://SOURCE-A.EXAMPLE///  ",
+            isBlacklisted = true,
         )
-        assertEquals(selectedA, equivalentA)
+        assertEquals(selectedA, equivalentBlacklistedA)
         assertTrue(
             resolveImportSourceSelection(
                 status = ImportBookSourceStatus(isNew = false, isUpdate = false),
-                manualSelection = equivalentA?.selected,
+                manualSelection = equivalentBlacklistedA?.selected,
+                selectExisting = false,
+                isBlacklisted = true,
+            )
+        )
+
+        // 空地址不得沿用任何历史选择
+        assertNull(resolveBoundManualSelection(selectedA, "   ", isBlacklisted = false))
+        assertNull(resolveBoundManualSelection(selectedA, "   ", isBlacklisted = true))
+        assertNull(
+            resolveBoundManualSelection(
+                BoundManualSelection("", true),
+                "https://source-a.example",
+                isBlacklisted = false,
+            )
+        )
+    }
+
+    @Test
+    fun `manual selection is preserved across url edits for non-blacklisted targets and manual unchecks`() {
+        // 手动取消勾选后，编辑 URL 为新的非黑名单地址时必须保持未勾选（不能被自动回勾）
+        val uncheckedA = BoundManualSelection(
+            normalizedUrl = "https://filter.invalid/candidate-1",
+            selected = false,
+        )
+        val editedUnchecked = resolveBoundManualSelection(
+            previous = uncheckedA,
+            currentUrl = "https://filter.invalid/edited/",
+            isBlacklisted = false,
+        )
+        assertEquals(
+            BoundManualSelection("https://filter.invalid/edited", false),
+            editedUnchecked,
+        )
+        assertFalse(
+            resolveImportSourceSelection(
+                status = ImportBookSourceStatus(isNew = true, isUpdate = false),
+                manualSelection = editedUnchecked?.selected,
                 selectExisting = false,
                 isBlacklisted = false,
             )
         )
 
-        // 空地址不得沿用任何历史选择
-        assertNull(resolveBoundManualSelection(selectedA, "   "))
-        assertNull(resolveBoundManualSelection(BoundManualSelection("", true), "https://source-a.example"))
+        // 手动勾选后，编辑 URL 为非黑名单地址时同样保留手动勾选，并更新绑定 URL
+        val checkedA = BoundManualSelection(
+            normalizedUrl = "https://source-a.example",
+            selected = true,
+        )
+        val editedToNormalC = resolveBoundManualSelection(
+            previous = checkedA,
+            currentUrl = "https://source-c.example/",
+            isBlacklisted = false,
+        )
+        assertEquals(
+            BoundManualSelection("https://source-c.example", true),
+            editedToNormalC,
+        )
+        assertTrue(
+            resolveImportSourceSelection(
+                status = ImportBookSourceStatus(isNew = false, isUpdate = false),
+                manualSelection = editedToNormalC?.selected,
+                selectExisting = false,
+                isBlacklisted = false,
+            )
+        )
+        // 后续再从 C 改成黑名单 B 时，因绑定已更新为 C (!= B)，旧勾选仍会被黑名单拦截
+        assertNull(
+            resolveBoundManualSelection(
+                previous = editedToNormalC,
+                currentUrl = "https://source-b.example",
+                isBlacklisted = true,
+            )
+        )
     }
 }

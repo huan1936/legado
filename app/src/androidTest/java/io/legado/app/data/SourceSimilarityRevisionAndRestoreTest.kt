@@ -1603,6 +1603,205 @@ class SourceSimilarityRevisionAndRestoreTest {
         }
     }
 
+    @Test
+    fun pureJsSourceAjaxAndConnectHttp403RoutesToManualReviewAndRecoversOnIncremental() = runBlocking {
+        val db = openDb()
+        val fullBody = buildSampleChapterBody()
+        val return403 = AtomicBoolean(true)
+        val searchHits = AtomicInteger(0)
+        val server = object : NanoHTTPD("127.0.0.1", 0) {
+            override fun serve(session: IHTTPSession): Response {
+                return when (session.uri) {
+                    "/js-ajax-search", "/js-connect-search" -> {
+                        searchHits.incrementAndGet()
+                        if (return403.get()) {
+                            newFixedLengthResponse(Response.Status.FORBIDDEN, "text/html; charset=utf-8", "<html>403 Forbidden</html>")
+                        } else {
+                            newFixedLengthResponse(Response.Status.OK, "application/json; charset=utf-8", """{"ok":true}""")
+                        }
+                    }
+                    else -> newFixedLengthResponse(Response.Status.OK, "text/plain; charset=utf-8", fullBody)
+                }
+            }
+        }
+        server.start()
+        try {
+            val baseUrl = "http://127.0.0.1:${server.listeningPort}"
+            val escapedBody = fullBody.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
+            fun buildPureJsSource(urlPath: String, name: String, fetchExpr: String) = BookSource(
+                bookSourceUrl = "$baseUrl$urlPath",
+                bookSourceName = name,
+                mainJs = """
+                    function search(key, page) {
+                        var raw = $fetchExpr;
+                        if (!raw || raw.indexOf('"ok":true') === -1) return [];
+                        return [{
+                            name: "青石河谷纪事",
+                            author: "示例作者",
+                            bookUrl: "$baseUrl/book/1",
+                            tocUrl: "$baseUrl/book/1"
+                        }];
+                    }
+                    function getBookInfo(book) { return book; }
+                    function getChapters(book) {
+                        return [{ title: "第2章 归途", url: "$baseUrl/ch/1" }];
+                    }
+                    function getContent(chapter, book) {
+                        return "$escapedBody";
+                    }
+                """.trimIndent(),
+            )
+            val jsAjaxSource = buildPureJsSource("/js-ajax", "Pure JS Ajax 403", """java.ajax("$baseUrl/js-ajax-search?q=" + key)""")
+            val jsConnectSource = buildPureJsSource("/js-connect", "Pure JS Connect 403", """java.connect("$baseUrl/js-connect-search?q=" + key).body()""")
+            db.bookSourceDao.insert(jsAjaxSource, jsConnectSource)
+            val service = SourceSimilarityFilterService()
+            val benchmark = SimilarityFilterBenchmark(
+                bookName = "青石河谷纪事",
+                author = "示例作者",
+                chapterTitle = "第2章 归途",
+                rawContent = fullBody,
+                timeoutSeconds = 15,
+                incrementalOnly = false,
+            )
+
+            // Run 1：纯 JS 源 java.ajax 与 java.connect 遭遇 HTTP 403 -> 不得掩盖为 200/BOOK_NOT_FOUND，均转待复核
+            for (src in listOf(jsAjaxSource, jsConnectSource)) {
+                val part = db.bookSourceDao.getBookSourcePart(src.bookSourceUrl)!!
+                val run1 = service.evaluateOneSource(
+                    selected = part,
+                    benchmark = benchmark,
+                    benchmarkHash = benchmark.benchmarkHash,
+                    benchmarkClean = benchmark.normalizedContent.cleanText,
+                    benchmarkCleanLen = benchmark.normalizedContent.cleanLength,
+                    cachedRecord = null,
+                    globalSemaphore = Semaphore(2),
+                    hostSemaphores = ConcurrentHashMap(),
+                    perHostLimit = 2,
+                    db = db,
+                )!!
+                assertEquals(SimilarityFilterStatus.NETWORK_OR_ERROR, run1.status)
+                assertTrue(run1.detail.contains("403"))
+            }
+            assertEquals(2, searchHits.get())
+
+            // Run 2（增量）：服务端恢复 200 后，增量模式必须重查并通过
+            return403.set(false)
+            val cachedByUrl = db.sourceSimilarityFilterRecordDao
+                .getByBenchmarkHash(benchmark.benchmarkHash)
+                .associateBy { it.bookSourceUrl }
+            for (src in listOf(jsAjaxSource, jsConnectSource)) {
+                val part = db.bookSourceDao.getBookSourcePart(src.bookSourceUrl)!!
+                val run2 = service.evaluateOneSource(
+                    selected = part,
+                    benchmark = benchmark.copy(incrementalOnly = true),
+                    benchmarkHash = benchmark.benchmarkHash,
+                    benchmarkClean = benchmark.normalizedContent.cleanText,
+                    benchmarkCleanLen = benchmark.normalizedContent.cleanLength,
+                    cachedRecord = cachedByUrl.getValue(src.bookSourceUrl),
+                    globalSemaphore = Semaphore(2),
+                    hostSemaphores = ConcurrentHashMap(),
+                    perHostLimit = 2,
+                    db = db,
+                )!!
+                assertFalse(run2.fromCache)
+                assertEquals(SimilarityFilterStatus.PASSED, run2.status)
+            }
+            assertEquals(4, searchHits.get())
+        } finally {
+            server.stop()
+        }
+    }
+
+    @Test
+    fun loginCheckJsDoesNotMaskHttp403UnderStrictFilter() = runBlocking {
+        val db = openDb()
+        val fullBody = buildSampleChapterBody()
+        val loginCheckHits = AtomicInteger(0)
+        val server = object : NanoHTTPD("127.0.0.1", 0) {
+            override fun serve(session: IHTTPSession): Response {
+                return when (session.uri) {
+                    "/login-check-probe" -> {
+                        loginCheckHits.incrementAndGet()
+                        newFixedLengthResponse(Response.Status.OK, "text/plain", "probed")
+                    }
+                    "/search" -> newFixedLengthResponse(
+                        Response.Status.FORBIDDEN,
+                        "text/html; charset=utf-8",
+                        "<html>403</html>",
+                    )
+                    else -> newFixedLengthResponse(Response.Status.NOT_FOUND, "text/plain", "404")
+                }
+            }
+        }
+        server.start()
+        try {
+            val baseUrl = "http://127.0.0.1:${server.listeningPort}"
+            val source = buildLocalSource(baseUrl, "LoginCheck 403 Source").copy(
+                loginCheckJs = """
+                    java.ajax("$baseUrl/login-check-probe");
+                    new Packages.io.legado.app.help.http.StrResponse("$baseUrl/search", "<html>empty</html>");
+                """.trimIndent(),
+            )
+            db.bookSourceDao.insert(source)
+            val part = db.bookSourceDao.getBookSourcePart(baseUrl)!!
+            val service = SourceSimilarityFilterService()
+            val benchmark = SimilarityFilterBenchmark(
+                bookName = "青石河谷纪事",
+                author = "示例作者",
+                chapterTitle = "第2章 归途",
+                rawContent = fullBody,
+                timeoutSeconds = 15,
+                incrementalOnly = false,
+            )
+
+            val run1 = service.evaluateOneSource(
+                selected = part,
+                benchmark = benchmark,
+                benchmarkHash = benchmark.benchmarkHash,
+                benchmarkClean = benchmark.normalizedContent.cleanText,
+                benchmarkCleanLen = benchmark.normalizedContent.cleanLength,
+                cachedRecord = null,
+                globalSemaphore = Semaphore(2),
+                hostSemaphores = ConcurrentHashMap(),
+                perHostLimit = 2,
+                db = db,
+            )!!
+            assertEquals(SimilarityFilterStatus.NETWORK_OR_ERROR, run1.status)
+            assertTrue(run1.detail.contains("403"))
+            assertEquals("403 时不应触发 loginCheckJs 掩盖受限响应", 0, loginCheckHits.get())
+        } finally {
+            server.stop()
+        }
+    }
+
+    @Test
+    fun chunkedSnapshotLoadingAndBatchDisableHandlesOverOneThousandSources() {
+        val db = openDb()
+        val total = 1_050
+        val sources = (1..total).map { i ->
+            BookSource(
+                bookSourceUrl = "https://chunk-test.example.com/source/$i",
+                bookSourceName = "ChunkSource-$i",
+                enabled = true,
+            )
+        }
+        db.bookSourceDao.insert(*sources.toTypedArray())
+        val urls = sources.map { it.bookSourceUrl }
+
+        val snapshots = SourceHelp.loadLiveBookSourceSnapshots(urls, db)
+        assertEquals(total, snapshots.size)
+
+        val targets = urls.map { url ->
+            BookSourceRevisionTarget(url, snapshots.getValue(url).sourceRevision)
+        }
+        val batch = SourceHelp.disableBookSourcesIfRevisionMatches(targets, db)
+        assertEquals(total, batch.succeededCount)
+        assertEquals(0, batch.skippedCount)
+
+        val after = SourceHelp.loadLiveBookSourceSnapshots(urls, db)
+        assertTrue(after.values.all { !it.enabled })
+    }
+
     private fun buildLocalSource(baseUrl: String, name: String): BookSource = BookSource(
         bookSourceUrl = baseUrl,
         bookSourceName = name,

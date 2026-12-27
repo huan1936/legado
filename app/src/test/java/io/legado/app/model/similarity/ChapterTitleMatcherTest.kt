@@ -393,4 +393,37 @@ class ChapterTitleMatcherTest {
         assertEquals(listOf("body_p1", "body_p2"), bodyPair.chapters.map { it.url })
         assertFalse(bodyPair.granularityMismatch)
     }
+
+    @Test
+    fun `volume prefix with middle dot or volume subtitle parses chapter number and preserves L2 mismatch over L3 mismatch`() {
+        val middleDot = ChapterTitleMatcher.parseChapterTitle("第一卷·第217章 归途")
+        assertEquals(217, middleDot.chapterNumber)
+        assertEquals("归途", middleDot.cleanCoreTitle)
+
+        val volumeSubtitle = ChapterTitleMatcher.parseChapterTitle("第一卷 潜龙在渊 第217章 归途")
+        assertEquals(217, volumeSubtitle.chapterNumber)
+        assertEquals("归途", volumeSubtitle.cleanCoreTitle)
+
+        val l2VsL3Mismatch = listOf(
+            ChapterCandidate(0, "第10章 无关错位(1/2)", "ch10_wrong"),
+            ChapterCandidate(1, "第12章 青云山大决战终篇(1/2)", "ch12_l2"),
+        )
+        val matched = ChapterTitleMatcher.matchTargetChaptersWithInfo(
+            chapters = l2VsL3Mismatch,
+            benchmarkTitle = "第10章 青云山大决战",
+        )
+        assertEquals(listOf("ch12_l2"), matched.chapters.map { it.url })
+        assertTrue(matched.granularityMismatch)
+
+        // 模板占位主机（如 https://{{baseUrl}}/search）应被拒绝并回退至 bookSourceUrl
+        assertEquals(null, BookSourceUrlNormalizer.extractHttpHost("https://{{baseUrl}}/search?q={{key}}"))
+        assertEquals(null, BookSourceUrlNormalizer.extractHttpHost("https://\${host}/s"))
+        assertEquals(
+            "real.example.com",
+            BookSourceUrlNormalizer.extractRateLimitHostKey(
+                searchUrl = "https://{{baseUrl}}/search?q={{key}}",
+                bookSourceUrl = "https://real.example.com",
+            ),
+        )
+    }
 }

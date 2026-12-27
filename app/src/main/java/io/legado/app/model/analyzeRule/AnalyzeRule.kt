@@ -19,6 +19,7 @@ import io.legado.app.exception.NoStackTraceException
 import io.legado.app.help.CacheManager
 import io.legado.app.help.JsExtensions
 import io.legado.app.help.http.BackstageWebView
+import io.legado.app.help.http.findTransientHttpStatusException
 import io.legado.app.help.http.cookieStore
 import io.legado.app.help.source.getShareScope
 import io.legado.app.help.source.getSharedGlobalStateKey
@@ -973,6 +974,7 @@ class AnalyzeRule(
             analyzeUrl.getStrResponse().body
         }.onFailure {
             coroutineContext.ensureActive()
+            it.findTransientHttpStatusException()?.let { e -> throw e }
             log("ajax(${urlStr}) error\n${it.stackTraceToString()}")
             it.printOnDebug()
         }.getOrElse {

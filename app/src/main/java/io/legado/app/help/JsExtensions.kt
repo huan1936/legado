@@ -21,8 +21,12 @@ import io.legado.app.help.http.CookieManager
 import io.legado.app.help.http.CookieManager.cookieJarHeader
 import io.legado.app.help.http.CookieStore
 import io.legado.app.help.http.taskCookies
+import io.legado.app.help.http.FailOnTransientHttpError
 import io.legado.app.help.http.SSLHelper
 import io.legado.app.help.http.StrResponse
+import io.legado.app.help.http.TransientHttpStatusException
+import io.legado.app.help.http.findTransientHttpStatusException
+import io.legado.app.help.http.isTransientHttpErrorCode
 import io.legado.app.help.http.resolveSubRequestConcurrency
 import io.legado.app.help.source.SourceHelp
 import io.legado.app.help.source.SourceVerificationHelp
@@ -200,6 +204,7 @@ interface JsExtensions : JsEncodeUtils {
             analyzeUrl.getStrResponse().body
         }.onFailure {
             rhinoContextOrNull?.ensureActive()
+            it.findTransientHttpStatusException()?.let { e -> throw e }
             AppLog.put("ajax(${urlStr}) error\n${it.localizedMessage}", it)
         }.getOrElse {
             it.stackTraceStr
@@ -251,21 +256,7 @@ interface JsExtensions : JsEncodeUtils {
     /**
      * 访问网络,返回Response<String>
      */
-    fun connect(urlStr: String): StrResponse {
-        val analyzeUrl = AnalyzeUrl(
-            urlStr,
-            source = getSource(),
-            coroutineContext = context
-        )
-        return kotlin.runCatching {
-            analyzeUrl.getStrResponse()
-        }.onFailure {
-            rhinoContextOrNull?.ensureActive()
-            AppLog.put("connect(${urlStr}) error\n${it.localizedMessage}", it)
-        }.getOrElse {
-            StrResponse(analyzeUrl.url, it.stackTraceStr)
-        }
-    }
+    fun connect(urlStr: String): StrResponse = connect(urlStr, null, null)
 
     fun connect(urlStr: String, header: String?): StrResponse {
         return connect(urlStr, header, null)
@@ -284,6 +275,7 @@ interface JsExtensions : JsEncodeUtils {
             analyzeUrl.getStrResponse()
         }.onFailure {
             rhinoContextOrNull?.ensureActive()
+            it.findTransientHttpStatusException()?.let { e -> throw e }
             AppLog.put("connect($urlStr,$header) error\n${it.localizedMessage}", it)
         }.getOrElse {
             StrResponse(analyzeUrl.url, it.stackTraceStr)
@@ -464,6 +456,7 @@ interface JsExtensions : JsEncodeUtils {
      */
     fun getVerificationCode(imageUrl: String): String {
         rhinoContext.ensureActive()
+        if (!canOpenSourceUi()) throw NoStackTraceException("已阻止当前操作中的书源验证码弹窗")
         requireSharedBrowserAllowed()
         val result = SourceVerificationHelp.getVerificationResult(
             getSource(), imageUrl, "", false, coroutineContext = context
@@ -633,7 +626,13 @@ interface JsExtensions : JsEncodeUtils {
         val source = getSource()
         val task = source.taskCookies
         val requestHeaders = parseJsRequestHeaders(headers).toMutableMap()
-        return ConcurrentRateLimiter(source).withLimitBlocking {
+        val strictTransientHttp = context[FailOnTransientHttpError] != null
+        val effectiveTimeout = if (strictTransientHttp) {
+            (timeout?.takeIf { it > 0 } ?: 10_000).coerceAtMost(15_000)
+        } else {
+            timeout ?: 30000
+        }
+        val executeJsoup: () -> Connection.Response = {
             rhinoContextOrNull?.ensureActive()
             if (task != null) {
                 // Jsoup handles a single hop here. Never enable the shared URLConnection jar.
@@ -645,16 +644,32 @@ interface JsExtensions : JsEncodeUtils {
             } else if (source?.enabledCookieJar == true) {
                 requestHeaders[cookieJarHeader] = "1"
             }
-            Jsoup.connect(url)
-                .sslSocketFactory(SSLHelper.unsafeSSLSocketFactory)
-                .timeout(timeout ?: 30000)
-                .ignoreContentType(true)
-                .followRedirects(false)
-                .apply { if (body != null) requestBody(body) }
-                .headers(requestHeaders)
-                .method(method)
-                .execute()
-                .also { if (task?.automatic == true) CookieManager.saveResponse(it, task) }
+            try {
+                Jsoup.connect(url)
+                    .sslSocketFactory(SSLHelper.unsafeSSLSocketFactory)
+                    .timeout(effectiveTimeout)
+                    .ignoreContentType(true)
+                    .followRedirects(false)
+                    .apply { if (body != null) requestBody(body) }
+                    .headers(requestHeaders)
+                    .method(method)
+                    .execute()
+                    .also { if (task?.automatic == true) CookieManager.saveResponse(it, task) }
+            } catch (e: org.jsoup.HttpStatusException) {
+                if (strictTransientHttp && isTransientHttpErrorCode(e.statusCode)) {
+                    throw TransientHttpStatusException(e.statusCode, e.url, e.message.orEmpty())
+                }
+                throw e
+            }
+        }
+        return if (strictTransientHttp) {
+            runBlocking(blockingContext) {
+                ConcurrentRateLimiter(source).withLimit {
+                    executeJsoup()
+                }
+            }
+        } else {
+            ConcurrentRateLimiter(source).withLimitBlocking(executeJsoup)
         }
     }
 

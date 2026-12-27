@@ -73,7 +73,7 @@ data class SimilarityFilterSessionState(
 )
 
 /**
- * 书源相似度过滤的全局会话管理器（独立于 Debug.isChecking，内部受锁累加 + 节流发射快照避免 O(N²) 拷贝与主线程风暴）。
+ * 书源相似度过滤的全局会话管理器（独立于 Debug.isChecking，内部受锁累加 + 节流发射快照 + 后台无锁聚类）。
  */
 object SourceSimilarityFilterManager {
 
@@ -81,8 +81,6 @@ object SourceSimilarityFilterManager {
     internal const val EXTRA_TARGETS_KEY = "similarityFilterTargetsKey"
     internal const val EXTRA_BENCHMARK_KEY = "similarityFilterBenchmarkKey"
     private const val EMIT_THROTTLE_MS = 180L
-    private const val SIMHASH_BAND_MASK = 0xFFFFL
-    private const val SIMHASH_BAND_COUNT = 4
 
     private val sessionIdGen = AtomicLong(1L)
     private val lock = Any()
@@ -163,102 +161,147 @@ object SourceSimilarityFilterManager {
         }
     }
 
-    fun removeDeletedSources(deletedUrls: Set<String>) {
-        if (deletedUrls.isEmpty()) return
-        val pendingReannotate: Triple<Long, Long, List<SimilarityFilterItemResult>>? = synchronized(lock) {
-            val removed = accumulatedResults.removeAll { it.source.bookSourceUrl in deletedUrls }
-            if (!removed) return
-            accumulationVersion++
-            val current = _state.value
-            if (current.finished) {
-                Triple(current.sessionId, accumulationVersion, accumulatedResults.toList())
-            } else {
-                _state.value = current.copy(
-                    results = accumulatedResults.toList(),
-                    stateVersion = current.stateVersion + 1L,
-                )
-                null
-            }
-        }
-        if (pendingReannotate != null) {
-            reannotateFinishedSessionLockFree(
-                expectedSessionId = pendingReannotate.first,
-                initialVersion = pendingReannotate.second,
-                initialSnapshot = pendingReannotate.third,
-            )
-        }
-    }
+    private data class MutationOutcome(
+        val changed: Boolean,
+        val skippedNonTextDelta: Int = 0,
+        val needsReannotate: Boolean = true,
+    )
 
-    fun markDisabledSources(disabledUrls: Set<String>) {
-        if (disabledUrls.isEmpty()) return
-        val pendingReannotate: Triple<Long, Long, List<SimilarityFilterItemResult>>? = synchronized(lock) {
-            var changed = false
-            for (i in accumulatedResults.indices) {
-                val item = accumulatedResults[i]
-                if (item.source.bookSourceUrl in disabledUrls && item.source.enabled) {
-                    accumulatedResults[i] = item.copy(source = item.source.copy(enabled = false))
-                    changed = true
+    private data class PendingReannotate(
+        val sessionId: Long,
+        val version: Long,
+        val snapshot: List<SimilarityFilterItemResult>,
+    )
+
+    private inline fun mutateResultsAndSync(
+        expectedSessionId: Long,
+        mutate: (MutableList<SimilarityFilterItemResult>) -> MutationOutcome,
+    ): Int {
+        var skippedDeltaOut = 0
+        val pending: PendingReannotate? = synchronized(lock) {
+            val current = _state.value
+            if (current.sessionId != expectedSessionId) return 0
+            val outcome = mutate(accumulatedResults)
+            if (!outcome.changed) return 0
+            skippedDeltaOut = outcome.skippedNonTextDelta
+            accumulationVersion++
+            if (current.finished && outcome.needsReannotate) {
+                pendingSkippedNonTextDelta += outcome.skippedNonTextDelta
+                PendingReannotate(current.sessionId, accumulationVersion, accumulatedResults.toList())
+            } else {
+                val remaining = accumulatedResults.size
+                val nextTotal = (current.totalCount - outcome.skippedNonTextDelta).coerceAtLeast(remaining)
+                val nextCompleted = if (outcome.skippedNonTextDelta > 0) {
+                    current.completedCount.coerceAtMost(remaining)
+                } else {
+                    current.completedCount
                 }
-            }
-            if (!changed) return
-            accumulationVersion++
-            val current = _state.value
-            if (current.finished) {
-                Triple(current.sessionId, accumulationVersion, accumulatedResults.toList())
-            } else {
                 // BookSourcePart.equals 仅比较 bookSourceUrl，必须递增 stateVersion 避免 StateFlow 吞掉本次发射
-                _state.value = current.copy(
-                    results = accumulatedResults.toList(),
-                    stateVersion = current.stateVersion + 1L,
-                )
-                null
-            }
-        }
-        if (pendingReannotate != null) {
-            reannotateFinishedSessionLockFree(
-                expectedSessionId = pendingReannotate.first,
-                initialVersion = pendingReannotate.second,
-                initialSnapshot = pendingReannotate.third,
-            )
-        }
-    }
-
-    fun removeExcludedNonTextSources(nonTextUrls: Set<String>): Int {
-        if (nonTextUrls.isEmpty()) return 0
-        var removedCount = 0
-        val pendingReannotate: Triple<Long, Long, List<SimilarityFilterItemResult>>? = synchronized(lock) {
-            val beforeSize = accumulatedResults.size
-            accumulatedResults.removeAll { it.source.bookSourceUrl in nonTextUrls }
-            removedCount = beforeSize - accumulatedResults.size
-            if (removedCount <= 0) return 0
-            accumulationVersion++
-            val current = _state.value
-            val remainingSize = accumulatedResults.size
-            val nextTotal = (current.totalCount - removedCount).coerceAtLeast(remainingSize)
-            val nextCompleted = current.completedCount.coerceAtMost(remainingSize)
-            val nextSkipped = current.skippedNonTextCount + removedCount
-            if (current.finished) {
-                pendingSkippedNonTextDelta += removedCount
-                Triple(current.sessionId, accumulationVersion, accumulatedResults.toList())
-            } else {
                 _state.value = current.copy(
                     totalCount = nextTotal,
                     completedCount = nextCompleted,
-                    skippedNonTextCount = nextSkipped,
+                    skippedNonTextCount = current.skippedNonTextCount + outcome.skippedNonTextDelta,
                     results = accumulatedResults.toList(),
                     stateVersion = current.stateVersion + 1L,
                 )
                 null
             }
         }
-        if (pendingReannotate != null) {
-            reannotateFinishedSessionLockFree(
-                expectedSessionId = pendingReannotate.first,
-                initialVersion = pendingReannotate.second,
-                initialSnapshot = pendingReannotate.third,
+        if (pending != null) {
+            reannotateFinishedSessionLockFree(pending.sessionId, pending.version, pending.snapshot)
+        }
+        return skippedDeltaOut
+    }
+
+    /**
+     * 在一次锁内合并应用批量操作后的禁用、删除、非文本排除与过期标注，
+     * 最多只执行一次无锁重聚类并发射一次 StateFlow（应在后台线程调用）。
+     */
+    internal fun applyPostActionUpdates(
+        expectedSessionId: Long,
+        disabledUrls: Set<String> = emptySet(),
+        deletedUrls: Set<String> = emptySet(),
+        nonTextUrls: Set<String> = emptySet(),
+        staleUrls: Set<String> = emptySet(),
+        retainedChangedUrls: Set<String> = emptySet(),
+        retainedChangedTag: String = "同组保留源已变更，请刷新",
+    ): Int {
+        if (disabledUrls.isEmpty() && deletedUrls.isEmpty() && nonTextUrls.isEmpty() &&
+            staleUrls.isEmpty() && retainedChangedUrls.isEmpty()
+        ) {
+            return 0
+        }
+        return mutateResultsAndSync(expectedSessionId = expectedSessionId) { list ->
+            var changed = false
+            var needsReannotate = false
+            if (disabledUrls.isNotEmpty() && applyDisableInPlace(list, disabledUrls)) {
+                changed = true
+                needsReannotate = true
+            }
+            if (deletedUrls.isNotEmpty() && list.removeAll { it.source.bookSourceUrl in deletedUrls }) {
+                changed = true
+                needsReannotate = true
+            }
+            var nonTextRemoved = 0
+            if (nonTextUrls.isNotEmpty()) {
+                val before = list.size
+                list.removeAll { it.source.bookSourceUrl in nonTextUrls }
+                nonTextRemoved = before - list.size
+                if (nonTextRemoved > 0) {
+                    changed = true
+                    needsReannotate = true
+                }
+            }
+            if (staleUrls.isNotEmpty() && applyStaleTagInPlace(list, staleUrls, "书源已变更，请重测")) {
+                changed = true
+            }
+            if (retainedChangedUrls.isNotEmpty() && applyStaleTagInPlace(list, retainedChangedUrls, retainedChangedTag)) {
+                changed = true
+            }
+            MutationOutcome(
+                changed = changed,
+                skippedNonTextDelta = nonTextRemoved,
+                needsReannotate = needsReannotate,
             )
         }
-        return removedCount
+    }
+
+    private fun applyDisableInPlace(
+        list: MutableList<SimilarityFilterItemResult>,
+        disabledUrls: Set<String>,
+    ): Boolean {
+        var changed = false
+        for (i in list.indices) {
+            val item = list[i]
+            if (item.source.bookSourceUrl in disabledUrls && item.source.enabled) {
+                list[i] = item.copy(source = item.source.copy(enabled = false))
+                changed = true
+            }
+        }
+        return changed
+    }
+
+    private fun applyStaleTagInPlace(
+        list: MutableList<SimilarityFilterItemResult>,
+        changedUrls: Set<String>,
+        staleTag: String,
+    ): Boolean {
+        var changed = false
+        for (i in list.indices) {
+            val item = list[i]
+            if (item.source.bookSourceUrl in changedUrls) {
+                val updatedDetail = when {
+                    item.detail.contains(staleTag) -> item.detail
+                    item.detail.isBlank() -> staleTag
+                    else -> "${item.detail} · $staleTag"
+                }
+                if (updatedDetail != item.detail) {
+                    list[i] = item.copy(detail = updatedDetail)
+                    changed = true
+                }
+            }
+        }
+        return changed
     }
 
     private fun reannotateFinishedSessionLockFree(
@@ -296,37 +339,6 @@ object SourceSimilarityFilterManager {
             if (retryState == null) return
             version = retryState.first
             snapshot = retryState.second
-        }
-    }
-
-    fun markStaleChangedSources(
-        changedUrls: Set<String>,
-        staleTag: String = "书源已变更，请重测",
-    ) {
-        if (changedUrls.isEmpty()) return
-        synchronized(lock) {
-            var changed = false
-            for (i in accumulatedResults.indices) {
-                val item = accumulatedResults[i]
-                if (item.source.bookSourceUrl in changedUrls) {
-                    val updatedDetail = when {
-                        item.detail.contains(staleTag) -> item.detail
-                        item.detail.isBlank() -> staleTag
-                        else -> "${item.detail} · $staleTag"
-                    }
-                    if (updatedDetail != item.detail) {
-                        accumulatedResults[i] = item.copy(detail = updatedDetail)
-                        changed = true
-                    }
-                }
-            }
-            if (changed) {
-                accumulationVersion++
-                _state.value = _state.value.copy(
-                    results = accumulatedResults.toList(),
-                    stateVersion = _state.value.stateVersion + 1L,
-                )
-            }
         }
     }
 
@@ -402,9 +414,7 @@ object SourceSimilarityFilterManager {
     ) {
         val shouldLaunch = synchronized(lock) {
             val current = _state.value
-            if (current.sessionId != sessionId || !current.running) {
-                false
-            } else if (finishingSessionId == sessionId) {
+            if (current.sessionId != sessionId || !current.running || finishingSessionId == sessionId) {
                 false
             } else {
                 finishingSessionId = sessionId
@@ -480,403 +490,8 @@ object SourceSimilarityFilterManager {
         }
     }
 
-    private class DuplicateCluster(
-        var id: Int,
-        val orderIndex: Int,
-        val leader: SimilarityFilterItemResult,
-        val leaderSourceHost: String,
-        val leaderSearchHost: String,
-        var confirmedSize: Int = 1,
-        var totalSize: Int = 1,
-        var absorbed: Boolean = false,
-        var parentCluster: DuplicateCluster? = null,
-    ) {
-        fun rootCluster(): DuplicateCluster {
-            var cur = this
-            while (cur.parentCluster != null) {
-                cur = cur.parentCluster!!
-            }
-            return cur
-        }
-    }
-
-    private class SourceHostClusterBucket {
-        val allClusters = ArrayList<DuplicateCluster>(2)
-        val emptySearchHostClusters = ArrayList<DuplicateCluster>(1)
-        val bySearchHost = HashMap<String, ArrayList<DuplicateCluster>>(2)
-
-        fun add(cluster: DuplicateCluster) {
-            allClusters.add(cluster)
-            if (cluster.leaderSearchHost.isEmpty()) {
-                emptySearchHostClusters.add(cluster)
-            } else {
-                bySearchHost.getOrPut(cluster.leaderSearchHost) { ArrayList(2) }.add(cluster)
-            }
-        }
-    }
-
-    private data class AssignedClusterEntry(
-        val item: SimilarityFilterItemResult,
-        val cluster: DuplicateCluster,
-        val peer: SimilarityFilterItemResult,
-        val reason: DuplicateMatchReason,
-    )
-
-    private data class DuplicateAnnotation(
-        val isDuplicate: Boolean,
-        val clusterId: Int,
-        val clusterSize: Int,
-        val confirmedSameSiteClusterSize: Int,
-        val matchReason: DuplicateMatchReason,
-        val leaderUrl: String,
-        val leaderName: String,
-        val hint: String,
-    )
-
-    private fun describeDuplicateAdvantage(
-        item: SimilarityFilterItemResult,
-        leader: SimilarityFilterItemResult,
-    ): String = when {
-        leader.source.enabled && !item.source.enabled -> "已停用"
-        leader.similarity > item.similarity -> "相似度较低"
-        leader.respondTime < item.respondTime -> "响应较慢"
-        else -> ""
-    }
-
-    private fun simHashBandKey(fp: Long, band: Int): Int {
-        return ((fp ushr (band * 16)) and SIMHASH_BAND_MASK).toInt()
-    }
-
-    /**
-     * 对通过的书源优先按「已启用 > 相似度降序 > 耗时升序」排序，采用两阶段索引聚类：
-     * 1. 第一阶段（同站强聚类优先）：按 sourceHost 建索引，仅在同标识域名桶内归并搜索域兼容且内容指纹一致
-     *    （CONTENT_AND_HOST）或无指纹冲突（SAME_HOST）的真实同站重复源，保证不同站点间的同章正文不会掩盖各自站内的重复源；
-     * 2. 第二阶段（跨簇待复核提示）：利用 64-bit SimHash 4 段 16-bit 鸽巢分桶索引（maxHammingDistance <= 3）
-     *    及 sourceHost / searchHost 首次出现映射，在近线性时间内完成 CONTENT_FINGERPRINT / SAME_HOST_ADVISORY /
-     *    SHARED_SEARCH_HOST 归类，与顺序全量扫描保持完全一致的平局决胜顺序。
-     */
     internal fun annotateDuplicatePassedSources(
         items: List<SimilarityFilterItemResult>,
         maxHammingDistance: Int = TextSimilarity.DEFAULT_SIMHASH_MAX_HAMMING_DISTANCE,
-    ): List<SimilarityFilterItemResult> {
-        val passedSorted = items
-            .filter { it.status == SimilarityFilterStatus.PASSED }
-            .sortedWith(
-                compareByDescending<SimilarityFilterItemResult> { it.source.enabled }
-                    .thenByDescending { it.similarity }
-                    .thenBy { it.respondTime }
-                    .thenBy { it.source.bookSourceUrl }
-            )
-
-        val clusters = ArrayList<DuplicateCluster>(passedSorted.size)
-        val clustersBySourceHost = HashMap<String, SourceHostClusterBucket>(passedSorted.size)
-        val assigned = HashMap<String, AssignedClusterEntry>(passedSorted.size * 4 / 3 + 1)
-
-        // 第一阶段：同站强聚类（按 sourceHost + searchHost 二级建桶，避免不同站点或同占位域名的 O(N²) 扫描）
-        for (item in passedSorted) {
-            val url = item.source.bookSourceUrl
-            val fp = item.contentFingerprint
-            val sourceHost = BookSourceUrlNormalizer.extractHttpHost(url).orEmpty()
-            val searchHost = item.hostKey
-
-            var matchedCluster: DuplicateCluster? = null
-            var matchReason = DuplicateMatchReason.NONE
-
-            val hostBucket = if (sourceHost.isNotEmpty()) clustersBySourceHost[sourceHost] else null
-            if (hostBucket != null) {
-                if (fp != null) {
-                    var bestDistance = maxHammingDistance + 1
-                    var bestOrder = Int.MAX_VALUE
-                    fun scanForContentAndHost(candidates: List<DuplicateCluster>?) {
-                        if (candidates.isNullOrEmpty()) return
-                        for (cluster in candidates) {
-                            val leaderFp = cluster.leader.contentFingerprint ?: continue
-                            val dist = TextSimilarity.hammingDistance(fp, leaderFp)
-                            if (dist <= maxHammingDistance &&
-                                (dist < bestDistance || (dist == bestDistance && cluster.orderIndex < bestOrder))
-                            ) {
-                                bestDistance = dist
-                                bestOrder = cluster.orderIndex
-                                matchedCluster = cluster
-                            }
-                        }
-                    }
-                    if (searchHost.isEmpty()) {
-                        scanForContentAndHost(hostBucket.allClusters)
-                    } else {
-                        scanForContentAndHost(hostBucket.bySearchHost[searchHost])
-                        scanForContentAndHost(hostBucket.emptySearchHostClusters)
-                    }
-                    if (matchedCluster != null) {
-                        matchReason = DuplicateMatchReason.CONTENT_AND_HOST
-                    }
-                }
-
-                if (matchedCluster == null) {
-                    var bestSameHost: DuplicateCluster? = null
-                    fun scanForSameHost(candidates: List<DuplicateCluster>?) {
-                        if (candidates.isNullOrEmpty()) return
-                        for (cluster in candidates) {
-                            if (fp == null || cluster.leader.contentFingerprint == null) {
-                                if (bestSameHost == null || cluster.orderIndex < bestSameHost!!.orderIndex) {
-                                    bestSameHost = cluster
-                                }
-                                break
-                            }
-                        }
-                    }
-                    if (searchHost.isEmpty()) {
-                        scanForSameHost(hostBucket.allClusters)
-                    } else {
-                        scanForSameHost(hostBucket.bySearchHost[searchHost])
-                        scanForSameHost(hostBucket.emptySearchHostClusters)
-                    }
-                    if (bestSameHost != null) {
-                        matchedCluster = bestSameHost
-                        matchReason = DuplicateMatchReason.SAME_HOST
-                    }
-                }
-            }
-
-            val matched = matchedCluster
-            if (matched != null) {
-                matched.confirmedSize++
-                matched.totalSize++
-                assigned[url] = AssignedClusterEntry(
-                    item = item,
-                    cluster = matched,
-                    peer = matched.leader,
-                    reason = matchReason,
-                )
-            } else {
-                val newCluster = DuplicateCluster(
-                    id = clusters.size + 1,
-                    orderIndex = clusters.size,
-                    leader = item,
-                    leaderSourceHost = sourceHost,
-                    leaderSearchHost = searchHost,
-                )
-                clusters.add(newCluster)
-                if (sourceHost.isNotEmpty()) {
-                    clustersBySourceHost.getOrPut(sourceHost) { SourceHostClusterBucket() }.add(newCluster)
-                }
-                assigned[url] = AssignedClusterEntry(
-                    item = item,
-                    cluster = newCluster,
-                    peer = item,
-                    reason = DuplicateMatchReason.NONE,
-                )
-            }
-        }
-
-        // 第二阶段：跨簇待复核提示（4×16-bit SimHash 分桶 + sourceHost/searchHost 首项索引）
-        val useBandIndex = maxHammingDistance in 0 until SIMHASH_BAND_COUNT
-        val bandTables = if (useBandIndex) {
-            Array(SIMHASH_BAND_COUNT) { HashMap<Int, ArrayList<Int>>() }
-        } else {
-            null
-        }
-        val visitedStamp = if (useBandIndex) IntArray(clusters.size) else null
-        val seenLeaderFingerprints = if (useBandIndex) HashSet<Long>(clusters.size * 4 / 3 + 1) else null
-        val firstClusterBySourceHost = HashMap<String, DuplicateCluster>(clusters.size)
-        val firstClusterBySearchHost = HashMap<String, DuplicateCluster>(clusters.size)
-
-        for (i in clusters.indices) {
-            val cluster = clusters[i]
-            if (!cluster.absorbed && cluster.confirmedSize == 1) {
-                val fp = cluster.leader.contentFingerprint
-                var matchedEarlier: DuplicateCluster? = null
-                var advisoryReason = DuplicateMatchReason.NONE
-
-                if (fp != null) {
-                    var bestDistance = maxHammingDistance + 1
-                    var bestIndex = Int.MAX_VALUE
-                    if (bandTables != null && visitedStamp != null) {
-                        val stamp = i + 1
-                        for (band in 0 until SIMHASH_BAND_COUNT) {
-                            val bucket = bandTables[band][simHashBandKey(fp, band)] ?: continue
-                            for (k in bucket.indices) {
-                                val j = bucket[k]
-                                if (visitedStamp[j] == stamp) continue
-                                visitedStamp[j] = stamp
-                                val earlier = clusters[j]
-                                val earlierFp = earlier.leader.contentFingerprint ?: continue
-                                val dist = TextSimilarity.hammingDistance(fp, earlierFp)
-                                if (dist <= maxHammingDistance &&
-                                    (dist < bestDistance || (dist == bestDistance && j < bestIndex))
-                                ) {
-                                    bestDistance = dist
-                                    bestIndex = j
-                                    matchedEarlier = earlier
-                                }
-                            }
-                        }
-                    } else {
-                        for (j in 0 until i) {
-                            val earlier = clusters[j]
-                            val earlierFp = earlier.leader.contentFingerprint ?: continue
-                            val dist = TextSimilarity.hammingDistance(fp, earlierFp)
-                            if (dist <= maxHammingDistance && dist < bestDistance) {
-                                bestDistance = dist
-                                matchedEarlier = earlier
-                            }
-                        }
-                    }
-                    if (matchedEarlier != null) {
-                        advisoryReason = DuplicateMatchReason.CONTENT_FINGERPRINT
-                    }
-                }
-
-                if (matchedEarlier == null && cluster.leaderSourceHost.isNotEmpty()) {
-                    val earlierHost = firstClusterBySourceHost[cluster.leaderSourceHost]
-                    if (earlierHost != null) {
-                        matchedEarlier = earlierHost
-                        advisoryReason = DuplicateMatchReason.SAME_HOST_ADVISORY
-                    }
-                }
-
-                if (matchedEarlier == null && cluster.leaderSearchHost.isNotEmpty()) {
-                    val earlierSearch = firstClusterBySearchHost[cluster.leaderSearchHost]
-                    if (earlierSearch != null) {
-                        matchedEarlier = earlierSearch
-                        advisoryReason = DuplicateMatchReason.SHARED_SEARCH_HOST
-                    }
-                }
-
-                if (matchedEarlier != null) {
-                    val rootCluster = matchedEarlier.rootCluster()
-                    cluster.absorbed = true
-                    cluster.parentCluster = rootCluster
-                    rootCluster.totalSize++
-                    val url = cluster.leader.source.bookSourceUrl
-                    assigned[url] = AssignedClusterEntry(
-                        item = cluster.leader,
-                        cluster = rootCluster,
-                        peer = matchedEarlier.leader,
-                        reason = advisoryReason,
-                    )
-                }
-            }
-
-            // 无论该簇是否独立或已被吸收，均按原始顺序纳入前序索引以供后续簇检索；
-            // 同指纹仅记录首次出现的最小索引（数学上更小索引必在同距离平局胜出，避免相同指纹桶退化为 O(N²)）。
-            if (bandTables != null && seenLeaderFingerprints != null) {
-                val leaderFp = cluster.leader.contentFingerprint
-                if (leaderFp != null && seenLeaderFingerprints.add(leaderFp)) {
-                    for (band in 0 until SIMHASH_BAND_COUNT) {
-                        bandTables[band]
-                            .getOrPut(simHashBandKey(leaderFp, band)) { ArrayList(2) }
-                            .add(i)
-                    }
-                }
-            }
-            if (cluster.leaderSourceHost.isNotEmpty() && cluster.leaderSourceHost !in firstClusterBySourceHost) {
-                firstClusterBySourceHost[cluster.leaderSourceHost] = cluster
-            }
-            if (cluster.leaderSearchHost.isNotEmpty() && cluster.leaderSearchHost !in firstClusterBySearchHost) {
-                firstClusterBySearchHost[cluster.leaderSearchHost] = cluster
-            }
-        }
-
-        var nextClusterId = 1
-        for (cluster in clusters) {
-            if (!cluster.absorbed) {
-                cluster.id = nextClusterId++
-            }
-        }
-
-        val annotationByUrl = HashMap<String, DuplicateAnnotation>(assigned.size * 4 / 3 + 1)
-        for ((url, entry) in assigned) {
-            val isDup = entry.reason != DuplicateMatchReason.NONE
-            val leaderUrl = if (isDup) entry.peer.source.bookSourceUrl else ""
-            val leaderName = if (isDup) {
-                entry.peer.source.bookSourceName.ifBlank { leaderUrl }
-            } else {
-                ""
-            }
-            val advantage = if (isDup) describeDuplicateAdvantage(entry.item, entry.peer) else ""
-            val hint = when (entry.reason) {
-                DuplicateMatchReason.NONE -> ""
-                DuplicateMatchReason.CONTENT_AND_HOST ->
-                    if (advantage.isNotEmpty()) "同站内容重复（$advantage，保留 $leaderName）" else "同站内容重复（保留 $leaderName）"
-                DuplicateMatchReason.CONTENT_FINGERPRINT ->
-                    "跨站单章相似·待复核（代表 $leaderName）"
-                DuplicateMatchReason.SHARED_SEARCH_HOST ->
-                    "共用搜索域·待复核（代表 $leaderName）"
-                DuplicateMatchReason.SAME_HOST_ADVISORY ->
-                    if (advantage.isNotEmpty()) "同标识域名·待复核（$advantage，代表 $leaderName）" else "同标识域名·待复核（代表 $leaderName）"
-                DuplicateMatchReason.SAME_HOST ->
-                    if (advantage.isNotEmpty()) "同站重复（$advantage，保留 $leaderName）" else "同站重复（保留 $leaderName）"
-            }
-            val confirmedClusterSize = if (entry.reason.isAdvisoryReview) {
-                1
-            } else {
-                entry.cluster.confirmedSize
-            }
-            annotationByUrl[url] = DuplicateAnnotation(
-                isDuplicate = isDup,
-                clusterId = entry.cluster.id,
-                clusterSize = entry.cluster.totalSize,
-                confirmedSameSiteClusterSize = confirmedClusterSize,
-                matchReason = entry.reason,
-                leaderUrl = leaderUrl,
-                leaderName = leaderName,
-                hint = hint,
-            )
-        }
-
-        return items.map { item ->
-            val ann = if (item.status == SimilarityFilterStatus.PASSED) {
-                annotationByUrl[item.source.bookSourceUrl]
-            } else {
-                null
-            }
-            if (ann == null) {
-                if (!item.isDuplicate &&
-                    item.duplicateClusterId == 0 &&
-                    item.duplicateClusterSize == 0 &&
-                    item.confirmedSameSiteClusterSize == 0 &&
-                    item.duplicateMatchReason == DuplicateMatchReason.NONE &&
-                    item.duplicateOfSourceUrl.isEmpty() &&
-                    item.duplicateOfSourceName.isEmpty() &&
-                    item.duplicateHint.isEmpty()
-                ) {
-                    item
-                } else {
-                    item.copy(
-                        duplicateHint = "",
-                        isDuplicate = false,
-                        duplicateClusterId = 0,
-                        duplicateClusterSize = 0,
-                        confirmedSameSiteClusterSize = 0,
-                        duplicateMatchReason = DuplicateMatchReason.NONE,
-                        duplicateOfSourceUrl = "",
-                        duplicateOfSourceName = "",
-                    )
-                }
-            } else if (
-                item.isDuplicate == ann.isDuplicate &&
-                item.duplicateClusterId == ann.clusterId &&
-                item.duplicateClusterSize == ann.clusterSize &&
-                item.confirmedSameSiteClusterSize == ann.confirmedSameSiteClusterSize &&
-                item.duplicateMatchReason == ann.matchReason &&
-                item.duplicateOfSourceUrl == ann.leaderUrl &&
-                item.duplicateOfSourceName == ann.leaderName &&
-                item.duplicateHint == ann.hint
-            ) {
-                item
-            } else {
-                item.copy(
-                    duplicateHint = ann.hint,
-                    isDuplicate = ann.isDuplicate,
-                    duplicateClusterId = ann.clusterId,
-                    duplicateClusterSize = ann.clusterSize,
-                    confirmedSameSiteClusterSize = ann.confirmedSameSiteClusterSize,
-                    duplicateMatchReason = ann.matchReason,
-                    duplicateOfSourceUrl = ann.leaderUrl,
-                    duplicateOfSourceName = ann.leaderName,
-                )
-            }
-        }
-    }
+    ): List<SimilarityFilterItemResult> = DuplicateSourceClusterer.annotate(items, maxHammingDistance)
 }

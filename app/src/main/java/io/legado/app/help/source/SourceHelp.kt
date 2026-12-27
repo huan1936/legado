@@ -4,7 +4,6 @@ import android.content.Intent
 import android.os.Build
 import androidx.annotation.RequiresApi
 import androidx.core.content.ContextCompat
-import io.legado.app.constant.BookSourceType
 import io.legado.app.constant.SourceType
 import io.legado.app.data.AppDatabase
 import io.legado.app.data.appDb
@@ -12,7 +11,6 @@ import io.legado.app.data.entities.BaseSource
 import io.legado.app.data.entities.BookSource
 import io.legado.app.data.entities.BookSourcePart
 import io.legado.app.data.entities.RssSource
-import java.util.concurrent.Callable
 import io.legado.app.help.AppCacheManager
 import io.legado.app.help.config.SourceConfig
 import io.legado.app.help.coroutine.Coroutine
@@ -28,6 +26,7 @@ import io.legado.app.utils.splitNotBlank
 import io.legado.app.utils.startActivity
 import io.legado.app.utils.toastOnUi
 import splitties.init.appCtx
+import java.util.concurrent.Callable
 
 object SourceHelp {
 
@@ -87,45 +86,37 @@ object SourceHelp {
         db: AppDatabase = appDb,
         clusterGuards: List<BookSourceClusterRetentionGuard> = emptyList(),
     ): RevisionCheckedBatchResult {
+        val allNeededUrls = buildList(targets.size + clusterGuards.sumOf { it.retainedSources.size }) {
+            targets.forEach { add(it.bookSourceUrl) }
+            clusterGuards.forEach { guard ->
+                guard.retainedSources.forEach { add(it.bookSourceUrl) }
+            }
+        }
+        var preloaded: Map<String, LiveBookSourceSnapshot> = emptyMap()
         return executeRevisionCheckedDisableCore(
             targets = targets,
             clusterGuards = clusterGuards,
-            runInTransaction = { block -> db.runInTransaction(Callable { block() }) },
-            getCurrentSource = { url ->
-                db.bookSourceDao.getBookSourcePart(url)?.let { part ->
-                    LiveBookSourceSnapshot(
-                        bookSourceUrl = part.bookSourceUrl,
-                        enabled = part.enabled,
-                        bookSourceType = part.bookSourceType,
-                        sourceRevision = part.sourceRevision,
-                    )
-                }
+            runInTransaction = { block ->
+                db.runInTransaction(Callable {
+                    preloaded = loadLiveBookSourceSnapshotsChunked(allNeededUrls, db)
+                    block()
+                })
             },
+            getCurrentSource = { url -> preloaded[url] },
             disableSource = { url -> db.bookSourceDao.enable(url, false) },
         )
     }
 
     /**
-     * 在同一数据库只读事务中读取指定书源 URL 的实时状态快照（存在性、启用态、书源类型与修订号）。
+     * 在同一数据库只读事务中分块批量读取指定书源 URL 的实时状态快照（存在性、启用态、书源类型与修订号）。
      */
     fun loadLiveBookSourceSnapshots(
         urls: Collection<String>,
         db: AppDatabase = appDb,
     ): Map<String, LiveBookSourceSnapshot> {
-        val uniqueUrls = urls.asSequence().filter { it.isNotEmpty() }.distinct().toList()
-        if (uniqueUrls.isEmpty()) return emptyMap()
+        if (urls.isEmpty()) return emptyMap()
         return db.runInTransaction(Callable {
-            val result = LinkedHashMap<String, LiveBookSourceSnapshot>(uniqueUrls.size * 4 / 3 + 1)
-            for (url in uniqueUrls) {
-                val part = db.bookSourceDao.getBookSourcePart(url) ?: continue
-                result[url] = LiveBookSourceSnapshot(
-                    bookSourceUrl = part.bookSourceUrl,
-                    enabled = part.enabled,
-                    bookSourceType = part.bookSourceType,
-                    sourceRevision = part.sourceRevision,
-                )
-            }
-            result
+            loadLiveBookSourceSnapshotsChunked(urls, db)
         })
     }
 
@@ -208,25 +199,18 @@ object SourceHelp {
     }
 
     fun insertBookSource(vararg bookSources: BookSource) {
-        insertBookSourceReturningInserted(bookSources.toList())
-    }
-
-    fun insertBookSourceReturningInserted(bookSources: Collection<BookSource>): List<BookSource> {
-        if (bookSources.isEmpty()) return emptyList()
         val bookSourcesGroup = bookSources.groupBy {
             is18Plus(it.bookSourceUrl)
         }
         bookSourcesGroup[true]?.forEach {
             appCtx.toastOnUi("${it.bookSourceName}是18+网址,禁止导入.")
         }
-        val inserted = bookSourcesGroup[false].orEmpty()
-        if (inserted.isNotEmpty()) {
-            appDb.bookSourceDao.insert(*inserted.toTypedArray())
+        bookSourcesGroup[false]?.let {
+            appDb.bookSourceDao.insert(*it.toTypedArray())
         }
         Coroutine.async {
             adjustSortNumber()
         }
-        return inserted
     }
 
     private fun is18Plus(url: String?): Boolean {
@@ -281,133 +265,4 @@ object SourceHelp {
         }
     }
 
-}
-
-data class BookSourceRevisionTarget(
-    val bookSourceUrl: String,
-    val expectedRevision: String,
-)
-
-data class BookSourceClusterRetentionGuard(
-    val clusterId: Int,
-    val guardedTargetUrls: Set<String>,
-    val retainedSources: List<BookSourceRevisionTarget>,
-)
-
-data class LiveBookSourceSnapshot(
-    val bookSourceUrl: String,
-    val enabled: Boolean,
-    val bookSourceType: Int,
-    val sourceRevision: String,
-) {
-    fun isValidTextRevision(expectedRevision: String): Boolean {
-        return bookSourceType == BookSourceType.default &&
-            expectedRevision.isNotBlank() &&
-            sourceRevision.isNotBlank() &&
-            sourceRevision == expectedRevision
-    }
-
-    fun isUsableRetainedTextSource(expectedRevision: String): Boolean {
-        return enabled && isValidTextRevision(expectedRevision)
-    }
-}
-
-data class RevisionCheckedBatchResult(
-    val succeededUrls: Set<String> = emptySet(),
-    val skippedInvalidRevisionUrls: Set<String> = emptySet(),
-    val skippedChangedUrls: Set<String> = emptySet(),
-    val skippedMissingUrls: Set<String> = emptySet(),
-    val skippedNonTextUrls: Set<String> = emptySet(),
-    val skippedRetainedChangedUrls: Set<String> = emptySet(),
-    val skippedPreviewExcludedUrls: Set<String> = emptySet(),
-) {
-    val succeededCount: Int get() = succeededUrls.size
-    val skippedUrls: Set<String>
-        get() = skippedInvalidRevisionUrls +
-            skippedChangedUrls +
-            skippedMissingUrls +
-            skippedNonTextUrls +
-            skippedRetainedChangedUrls +
-            skippedPreviewExcludedUrls
-    val skippedCount: Int
-        get() = skippedUrls.size
-}
-
-internal fun executeRevisionCheckedDisableCore(
-    targets: List<BookSourceRevisionTarget>,
-    runInTransaction: (() -> RevisionCheckedBatchResult) -> RevisionCheckedBatchResult,
-    getCurrentSource: (url: String) -> LiveBookSourceSnapshot?,
-    disableSource: (url: String) -> Unit,
-    clusterGuards: List<BookSourceClusterRetentionGuard> = emptyList(),
-): RevisionCheckedBatchResult {
-    if (targets.isEmpty()) return RevisionCheckedBatchResult()
-    val uniqueTargets = LinkedHashMap<String, BookSourceRevisionTarget>(targets.size)
-    for (target in targets) {
-        if (target.bookSourceUrl.isNotEmpty() && target.bookSourceUrl !in uniqueTargets) {
-            uniqueTargets[target.bookSourceUrl] = target
-        }
-    }
-    if (uniqueTargets.isEmpty()) return RevisionCheckedBatchResult()
-
-    return runInTransaction {
-        val succeeded = LinkedHashSet<String>()
-        val skippedInvalid = LinkedHashSet<String>()
-        val skippedChanged = LinkedHashSet<String>()
-        val skippedMissing = LinkedHashSet<String>()
-        val skippedNonText = LinkedHashSet<String>()
-        val skippedRetainedChanged = LinkedHashSet<String>()
-
-        // 先在事务内统一校验受影响通过聚类的保留源是否仍存在、启用、为文本源且版本未变
-        val blockedByRetainedChange = HashSet<String>()
-        for (guard in clusterGuards) {
-            if (guard.guardedTargetUrls.isEmpty() || guard.retainedSources.isEmpty()) continue
-            val allRetainedValid = guard.retainedSources.all { retained ->
-                if (retained.bookSourceUrl in uniqueTargets) return@all false
-                val currentRetained = getCurrentSource(retained.bookSourceUrl) ?: return@all false
-                currentRetained.isUsableRetainedTextSource(retained.expectedRevision)
-            }
-            if (!allRetainedValid) {
-                blockedByRetainedChange.addAll(guard.guardedTargetUrls)
-            }
-        }
-
-        for ((url, target) in uniqueTargets) {
-            if (target.expectedRevision.isBlank()) {
-                skippedInvalid.add(url)
-                continue
-            }
-            val current = getCurrentSource(url)
-            if (current == null) {
-                skippedMissing.add(url)
-                continue
-            }
-            if (current.bookSourceType != BookSourceType.default) {
-                skippedNonText.add(url)
-                continue
-            }
-            if (current.sourceRevision.isBlank()) {
-                skippedInvalid.add(url)
-                continue
-            }
-            if (current.sourceRevision != target.expectedRevision) {
-                skippedChanged.add(url)
-                continue
-            }
-            if (url in blockedByRetainedChange) {
-                skippedRetainedChanged.add(url)
-                continue
-            }
-            disableSource(url)
-            succeeded.add(url)
-        }
-
-        RevisionCheckedBatchResult(
-            succeededUrls = succeeded,
-            skippedInvalidRevisionUrls = skippedInvalid,
-            skippedChangedUrls = skippedChanged,
-            skippedMissingUrls = skippedMissing,
-            skippedNonTextUrls = skippedNonText,
-            skippedRetainedChangedUrls = skippedRetainedChanged,
-        )
-    }
 }

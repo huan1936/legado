@@ -968,4 +968,130 @@ class SourceSimilarityDuplicateClusteringTest {
             }
         }
     }
+
+    @Test
+    fun `computeDuplicateSelection reports cluster count for retained changed and does not self-block healthy leader siblings`() {
+        val leaderA = makeItem(
+            url = "https://same.test/a",
+            name = "A",
+            similarity = 0.99f,
+            respondTime = 100L,
+            fingerprint = 0x1111_2222_3333_4444L,
+            hostKey = "same.test",
+            sourceRevision = "rev-a",
+        )
+        val dups = (1..5).map { idx ->
+            makeItem(
+                url = "https://same.test/b$idx",
+                name = "B$idx",
+                similarity = 0.98f,
+                respondTime = 150L + idx,
+                fingerprint = 0x1111_2222_3333_4444L,
+                hostKey = "same.test",
+                sourceRevision = "rev-b$idx",
+            )
+        }
+        val annotated = SourceSimilarityFilterManager.annotateDuplicatePassedSources(listOf(leaderA) + dups)
+
+        // 场景 A：仅 1 个同站聚类（含 5 个重复源），保留代表源 A 在库中停用 -> skippedRetainedChanged 必须记为 1 个分组（而非 5）
+        val liveLeaderDisabled = buildMap {
+            put(leaderA.source.bookSourceUrl, LiveBookSourceSnapshot(leaderA.source.bookSourceUrl, enabled = false, bookSourceType = 0, sourceRevision = "rev-a"))
+            dups.forEach { d ->
+                put(d.source.bookSourceUrl, LiveBookSourceSnapshot(d.source.bookSourceUrl, enabled = true, bookSourceType = 0, sourceRevision = d.source.sourceRevision))
+            }
+        }
+        val (selWhenLeaderDisabled, resWhenLeaderDisabled) = computeDuplicateSelection(
+            results = annotated,
+            currentSelectedUrls = emptySet(),
+            bookshelfCounts = emptyMap(),
+            liveSourcesByUrl = liveLeaderDisabled,
+        )
+        assertTrue(selWhenLeaderDisabled.isEmpty())
+        assertEquals(1, resWhenLeaderDisabled.skippedRetainedChanged)
+
+        // 场景 B：代表源 A 完好启用，仅重复源 B1 在库中被外部停用 -> 不应自阻塞也不应阻塞其余重复源 B2..B5
+        val liveOnlyDupDisabled = buildMap {
+            put(leaderA.source.bookSourceUrl, LiveBookSourceSnapshot(leaderA.source.bookSourceUrl, enabled = true, bookSourceType = 0, sourceRevision = "rev-a"))
+            dups.forEachIndexed { i, d ->
+                put(d.source.bookSourceUrl, LiveBookSourceSnapshot(d.source.bookSourceUrl, enabled = i != 0, bookSourceType = 0, sourceRevision = d.source.sourceRevision))
+            }
+        }
+        val (selWhenOnlyDupDisabled, resWhenOnlyDupDisabled) = computeDuplicateSelection(
+            results = annotated,
+            currentSelectedUrls = emptySet(),
+            bookshelfCounts = emptyMap(),
+            liveSourcesByUrl = liveOnlyDupDisabled,
+        )
+        assertEquals(5, selWhenOnlyDupDisabled.size)
+        assertEquals(0, resWhenOnlyDupDisabled.skippedRetainedChanged)
+    }
+
+    @Test
+    fun `placeholder host empty searchHost 5000 items and duplicate selection scale linearly`() {
+        val count = 5_000
+        val samePlaceholderEmptySearch = (0 until count).map { idx ->
+            val fp = (idx.toLong() + 1L) * -7046029254386353131L
+            makeItem(
+                url = "https://placeholder.example.com/source/$idx",
+                name = "Placeholder-$idx",
+                similarity = 0.90f + (idx % 10) * 0.005f,
+                respondTime = 100L + (idx % 50),
+                fingerprint = fp,
+                hostKey = "",
+            )
+        }
+        val clusterStart = System.nanoTime()
+        val clustered = SourceSimilarityFilterManager.annotateDuplicatePassedSources(samePlaceholderEmptySearch)
+        val clusterMs = (System.nanoTime() - clusterStart) / 1_000_000L
+        assertEquals(count, clustered.size)
+        assertTrue("5000 same-placeholder empty-searchHost clustering took ${clusterMs}ms", clusterMs < 5_000L)
+
+        // 5000 同站重复源批量勾选不得退化为 O(N²)
+        val largeClusterItems = (0 until count).map { idx ->
+            makeItem(
+                url = "https://mirror-${idx % 50}.example.com/s/$idx",
+                name = "Mirror-$idx",
+                similarity = 0.99f - (idx % 100) * 0.0001f,
+                respondTime = 100L + idx,
+                fingerprint = 0x55AA_55AA_55AA_55AAL + (idx % 50),
+                hostKey = "mirror-${idx % 50}.example.com",
+            )
+        }
+        val annotatedMirrors = SourceSimilarityFilterManager.annotateDuplicatePassedSources(largeClusterItems)
+        val selStart = System.nanoTime()
+        val (selected, selRes) = computeDuplicateSelection(
+            results = annotatedMirrors,
+            currentSelectedUrls = emptySet(),
+            bookshelfCounts = emptyMap(),
+        )
+        val selMs = (System.nanoTime() - selStart) / 1_000_000L
+        assertEquals(count - 50, selected.size)
+        assertEquals(count - 50, selRes.added)
+        assertTrue("5000 duplicate selection took ${selMs}ms", selMs < 3_000L)
+
+        // 核验域名交错与 fallback 状态优先级（LOW_SIMILARITY 0f 应优先于 LENGTH_MISMATCH 0f）
+        val interleaved = io.legado.app.service.SourceSimilarityEvaluator.interleaveTargetsByHost(
+            listOf(
+                BookSourcePart(bookSourceUrl = "https://a.test/1", bookSourceName = "a1"),
+                BookSourcePart(bookSourceUrl = "https://a.test/2", bookSourceName = "a2"),
+                BookSourcePart(bookSourceUrl = "https://b.test/1", bookSourceName = "b1"),
+                BookSourcePart(bookSourceUrl = "https://b.test/2", bookSourceName = "b2"),
+            )
+        )
+        assertEquals(
+            listOf("https://a.test/1", "https://b.test/1", "https://a.test/2", "https://b.test/2"),
+            interleaved.map { it.bookSourceUrl },
+        )
+        val lowSimZero = makeItem("https://x.test/1", "x1", similarity = 0f).copy(
+            status = SimilarityFilterStatus.LOW_SIMILARITY,
+            candidateCleanLength = 1000,
+        )
+        val lenMismatchZero = makeItem("https://x.test/1", "x1", similarity = 0f).copy(
+            status = SimilarityFilterStatus.LENGTH_MISMATCH,
+            candidateCleanLength = 3000,
+            lengthRatio = 3.0f,
+        )
+        assertTrue(io.legado.app.service.SourceSimilarityEvaluator.shouldPreferFallback(lowSimZero, lenMismatchZero))
+        assertFalse(io.legado.app.service.SourceSimilarityEvaluator.shouldPreferFallback(lenMismatchZero, lowSimZero))
+    }
 }

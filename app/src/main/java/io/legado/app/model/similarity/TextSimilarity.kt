@@ -54,21 +54,8 @@ object TextSimilarity {
     ): SimilarityEvaluation {
         val benchLen = benchmarkCleanText.length
         val candLen = candidateCleanText.length
-        if (benchLen == 0 || candLen == 0) {
-            return SimilarityEvaluation(
-                status = SimilarityFilterStatus.LENGTH_MISMATCH,
-                similarity = 0f,
-                jaccard = 0f,
-                containment = 0f,
-                lengthRatio = 0f,
-                candidateCleanLength = candLen,
-                benchmarkCleanLength = benchLen,
-                contentFingerprint = null,
-            )
-        }
-
-        val ratio = candLen.toFloat() / benchLen.toFloat()
-        if (ratio < minLengthRatio || ratio > maxLengthRatio) {
+        val ratio = if (benchLen > 0 && candLen > 0) candLen.toFloat() / benchLen.toFloat() else 0f
+        if (benchLen == 0 || candLen == 0 || ratio < minLengthRatio || ratio > maxLengthRatio) {
             return SimilarityEvaluation(
                 status = SimilarityFilterStatus.LENGTH_MISMATCH,
                 similarity = 0f,
@@ -81,8 +68,9 @@ object TextSimilarity {
             )
         }
 
-        val benchShingles = buildShingleHashes(benchmarkCleanText)
-        val candShingles = buildShingleHashes(candidateCleanText)
+        val shingleWidth = if (minOf(benchLen, candLen) < 3) 1 else 3
+        val benchShingles = buildShingleHashes(benchmarkCleanText, shingleWidth)
+        val candShingles = buildShingleHashes(candidateCleanText, shingleWidth)
 
         var intersection = 0
         val (smaller, larger) = if (benchShingles.size <= candShingles.size) {
@@ -101,6 +89,7 @@ object TextSimilarity {
         val score = 0.6f * jaccard + 0.4f * containment
 
         val passed = score >= minSimilarity
+        val fingerprintHashes = if (shingleWidth == 3) candShingles else buildShingleHashes(candidateCleanText)
         return SimilarityEvaluation(
             status = if (passed) SimilarityFilterStatus.PASSED else SimilarityFilterStatus.LOW_SIMILARITY,
             similarity = score,
@@ -109,7 +98,7 @@ object TextSimilarity {
             lengthRatio = ratio,
             candidateCleanLength = candLen,
             benchmarkCleanLength = benchLen,
-            contentFingerprint = computeSimHash64FromHashes(candShingles),
+            contentFingerprint = computeSimHash64FromHashes(fingerprintHashes),
         )
     }
 
@@ -153,33 +142,28 @@ object TextSimilarity {
                 if (candidateCleanLength <= 0 || lengthRatio < minLengthRatio || lengthRatio > maxLengthRatio) {
                     SimilarityFilterStatus.LENGTH_MISMATCH
                 } else {
-                    // 字数比区间被放宽，历史记录未计算过相似度，需要重新抓取
                     null
                 }
             }
             SimilarityFilterStatus.PASSED -> {
                 if (candidateCleanLength > 0 &&
-                    lengthRatio >= minLengthRatio &&
-                    lengthRatio <= maxLengthRatio &&
+                    lengthRatio in minLengthRatio..maxLengthRatio &&
                     similarity >= minSimilarity &&
                     hasContentFingerprint
                 ) {
                     SimilarityFilterStatus.PASSED
                 } else {
-                    // 阈值收紧导致原 PASSED 不再通过或缺少指纹：需重查剩余候选/补算指纹
                     null
                 }
             }
             SimilarityFilterStatus.LOW_SIMILARITY -> {
-                if (candidateCleanLength <= 0 || lengthRatio < minLengthRatio || lengthRatio > maxLengthRatio) {
-                    // 字数比区间收紧且可能同时调整了相似度阈值，保守重查避免漏掉其他候选
+                if (candidateCleanLength <= 0 || lengthRatio !in minLengthRatio..maxLengthRatio) {
                     null
                 } else if (similarity < minSimilarity) {
                     SimilarityFilterStatus.LOW_SIMILARITY
                 } else if (hasContentFingerprint) {
                     SimilarityFilterStatus.PASSED
                 } else {
-                    // 旧缓存低分记录缺少内容指纹，放宽阈值升格为通过时需重抓补算，保证增量与全量聚类一致
                     null
                 }
             }
@@ -200,11 +184,7 @@ object TextSimilarity {
         val weights = IntArray(64)
         for (hash in shingleHashes) {
             for (bit in 0 until 64) {
-                if (((hash ushr bit) and 1L) != 0L) {
-                    weights[bit]++
-                } else {
-                    weights[bit]--
-                }
+                if (((hash ushr bit) and 1L) != 0L) weights[bit]++ else weights[bit]--
             }
         }
         var fingerprint = 0L
@@ -216,9 +196,7 @@ object TextSimilarity {
         return fingerprint
     }
 
-    fun hammingDistance(a: Long, b: Long): Int {
-        return java.lang.Long.bitCount(a xor b)
-    }
+    fun hammingDistance(a: Long, b: Long): Int = java.lang.Long.bitCount(a xor b)
 
     internal fun buildShingleHashes(cleanText: String, n: Int = 3): HashSet<Long> {
         val len = cleanText.length
@@ -253,15 +231,17 @@ object TextSimilarity {
         searchKeyword: String = normalizedBookName,
     ): String {
         val digest = MessageDigest.getInstance("SHA-256")
-        digest.update(searchKeyword.toByteArray(Charsets.UTF_8))
-        digest.update(0)
-        digest.update(normalizedBookName.toByteArray(Charsets.UTF_8))
-        digest.update(0)
-        digest.update(normalizedAuthor.toByteArray(Charsets.UTF_8))
-        digest.update(0)
-        digest.update(normalizedChapterTitle.toByteArray(Charsets.UTF_8))
-        digest.update(0)
-        digest.update(cleanContent.toByteArray(Charsets.UTF_8))
+        val fields = arrayOf(
+            searchKeyword,
+            normalizedBookName,
+            normalizedAuthor,
+            normalizedChapterTitle,
+            cleanContent,
+        )
+        fields.forEachIndexed { index, field ->
+            if (index > 0) digest.update(0)
+            digest.update(field.toByteArray(Charsets.UTF_8))
+        }
         return digest.digest().joinToString("") { "%02x".format(it) }
     }
 }

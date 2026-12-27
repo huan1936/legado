@@ -11,7 +11,9 @@ import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -46,6 +48,7 @@ import okhttp3.Request
 import okhttp3.Response
 import org.apache.commons.text.StringEscapeUtils
 import splitties.init.appCtx
+import java.io.IOException
 import java.lang.ref.WeakReference
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -239,6 +242,47 @@ class BackstageWebView(
         fun read(): String? = result.takeIf { navigationContext.isActive }
     }
 
+    private fun isStrictMainFrameFailure(
+        view: WebView?,
+        request: WebResourceRequest?,
+        navigationContext: CoroutineContext,
+    ): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
+        view != null &&
+        ownsWebView(view, navigationContext) &&
+        navigationContext[FailOnTransientHttpError] != null &&
+        request?.isForMainFrame == true
+
+    private fun handleStrictMainFrameHttpError(
+        view: WebView?,
+        request: WebResourceRequest?,
+        errorResponse: WebResourceResponse?,
+        navigationContext: CoroutineContext,
+    ) {
+        if (!isStrictMainFrameFailure(view, request, navigationContext) || errorResponse == null) return
+        val statusCode = errorResponse.statusCode
+        if (!isTransientHttpErrorCode(statusCode)) return
+        val failedUrl = request?.url?.toString() ?: url.orEmpty()
+        callback?.onError(
+            TransientHttpStatusException(
+                code = statusCode,
+                url = failedUrl,
+                statusMessage = errorResponse.reasonPhrase.orEmpty(),
+            )
+        )
+        destroy()
+    }
+
+    private fun handleStrictMainFrameError(
+        view: WebView?,
+        request: WebResourceRequest?,
+        error: WebResourceError?,
+        navigationContext: CoroutineContext,
+    ) {
+        if (!isStrictMainFrameFailure(view, request, navigationContext) || error == null) return
+        callback?.onError(IOException("WebView error ${error.errorCode}: ${error.description}"))
+        destroy()
+    }
+
     private inner class HtmlWebViewClient(
         private val navigationContext: CoroutineContext
     ) : WebViewClient() {
@@ -270,6 +314,22 @@ class BackstageWebView(
             }
             mHandler.removeCallbacks(runnable)
             mHandler.postDelayed(runnable, 100L + delayTime)
+        }
+
+        override fun onReceivedHttpError(
+            view: WebView?,
+            request: WebResourceRequest?,
+            errorResponse: WebResourceResponse?
+        ) {
+            handleStrictMainFrameHttpError(view, request, errorResponse, navigationContext)
+        }
+
+        override fun onReceivedError(
+            view: WebView?,
+            request: WebResourceRequest?,
+            error: WebResourceError?
+        ) {
+            handleStrictMainFrameError(view, request, error, navigationContext)
         }
 
         @SuppressLint("WebViewClientOnReceivedSslError")
@@ -426,6 +486,22 @@ class BackstageWebView(
                 val runnable = LoadJsRunnable(webView, javaScript)
                 mHandler.postDelayed(runnable, 100L + delayTime)
             }
+        }
+
+        override fun onReceivedHttpError(
+            view: WebView?,
+            request: WebResourceRequest?,
+            errorResponse: WebResourceResponse?
+        ) {
+            handleStrictMainFrameHttpError(view, request, errorResponse, navigationContext)
+        }
+
+        override fun onReceivedError(
+            view: WebView?,
+            request: WebResourceRequest?,
+            error: WebResourceError?
+        ) {
+            handleStrictMainFrameError(view, request, error, navigationContext)
         }
 
         @SuppressLint("WebViewClientOnReceivedSslError")

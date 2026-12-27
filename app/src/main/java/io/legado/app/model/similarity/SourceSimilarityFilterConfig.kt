@@ -22,7 +22,6 @@ data class SimilarityFilterBenchmark(
     val normalizedBookName: String by lazy { ChapterTitleMatcher.normalizeBookTitle(bookName) }
     val normalizedAuthor: String by lazy { ChapterTitleMatcher.normalizeAuthor(author) }
     val parsedChapterTitle: ParsedChapterTitle by lazy { ChapterTitleMatcher.parseChapterTitle(chapterTitle) }
-    val normalizedChapterTitle: String by lazy { parsedChapterTitle.cleanCoreTitle }
     val normalizedContent: NormalizedContent by lazy { ContentNormalizer.normalize(rawContent, chapterTitle) }
     val benchmarkHash: String by lazy {
         TextSimilarity.computeBenchmarkHash(
@@ -79,6 +78,13 @@ object SourceSimilarityFilterConfig {
     const val DEFAULT_PER_HOST_LIMIT = 2
     const val MAX_CONTENT_CHARS = 50_000
 
+    val MIN_SIMILARITY_RANGE = 0.10f..0.99f
+    val MIN_LENGTH_RATIO_RANGE = 0.05f..1.0f
+    const val MAX_LENGTH_RATIO_UPPER = 10.0f
+    val TIMEOUT_SECONDS_RANGE = 5..180
+    val CONCURRENCY_RANGE = 1..32
+    val PER_HOST_LIMIT_RANGE = 1..8
+
     private const val KEY_BOOK_NAME = "similarityFilter_bookName"
     private const val KEY_AUTHOR = "similarityFilter_author"
     private const val KEY_CHAPTER_TITLE = "similarityFilter_chapterTitle"
@@ -111,16 +117,9 @@ object SourceSimilarityFilterConfig {
         }.getOrElse {
             runCatching { CacheManager.delete(KEY_RAW_CONTENT) }
             ""
-        }.let { text ->
-            if (text.length > MAX_CONTENT_CHARS) text.substring(0, MAX_CONTENT_CHARS) else text
-        }
+        }.take(MAX_CONTENT_CHARS)
         set(value) {
-            val bounded = if (value.length > MAX_CONTENT_CHARS) {
-                value.substring(0, MAX_CONTENT_CHARS)
-            } else {
-                value
-            }
-            CacheManager.put(KEY_RAW_CONTENT, bounded)
+            CacheManager.put(KEY_RAW_CONTENT, value.take(MAX_CONTENT_CHARS))
         }
 
     var minLengthRatio: Float
@@ -137,15 +136,15 @@ object SourceSimilarityFilterConfig {
 
     var timeoutSeconds: Int
         get() = CacheManager.getInt(KEY_TIMEOUT_SECONDS) ?: DEFAULT_TIMEOUT_SECONDS
-        set(value) { CacheManager.put(KEY_TIMEOUT_SECONDS, value.coerceIn(5, 180)) }
+        set(value) { CacheManager.put(KEY_TIMEOUT_SECONDS, value.coerceIn(TIMEOUT_SECONDS_RANGE)) }
 
     var concurrency: Int
         get() = CacheManager.getInt(KEY_CONCURRENCY) ?: defaultConcurrency()
-        set(value) { CacheManager.put(KEY_CONCURRENCY, value.coerceIn(1, 32)) }
+        set(value) { CacheManager.put(KEY_CONCURRENCY, value.coerceIn(CONCURRENCY_RANGE)) }
 
     var perHostLimit: Int
         get() = CacheManager.getInt(KEY_PER_HOST_LIMIT) ?: DEFAULT_PER_HOST_LIMIT
-        set(value) { CacheManager.put(KEY_PER_HOST_LIMIT, value.coerceIn(1, 8)) }
+        set(value) { CacheManager.put(KEY_PER_HOST_LIMIT, value.coerceIn(PER_HOST_LIMIT_RANGE)) }
 
     var incrementalOnly: Boolean
         get() = CacheManager.get(KEY_INCREMENTAL_ONLY)?.toBooleanStrictOrNull() ?: false
@@ -172,19 +171,17 @@ object SourceSimilarityFilterConfig {
         incrementalOnly = benchmark.incrementalOnly
     }
 
-    fun loadDraft(): SimilarityFilterBenchmark {
-        return SimilarityFilterBenchmark(
-            bookName = bookName,
-            author = author,
-            chapterTitle = chapterTitle,
-            rawContent = rawContent,
-            minLengthRatio = minLengthRatio,
-            maxLengthRatio = maxLengthRatio,
-            minSimilarity = minSimilarity,
-            timeoutSeconds = timeoutSeconds,
-            concurrency = concurrency,
-            perHostLimit = perHostLimit,
-            incrementalOnly = incrementalOnly,
-        )
-    }
+    fun loadDraft(): SimilarityFilterBenchmark = SimilarityFilterBenchmark(
+        bookName = bookName,
+        author = author,
+        chapterTitle = chapterTitle,
+        rawContent = rawContent,
+        minLengthRatio = minLengthRatio,
+        maxLengthRatio = maxLengthRatio,
+        minSimilarity = minSimilarity,
+        timeoutSeconds = timeoutSeconds,
+        concurrency = concurrency,
+        perHostLimit = perHostLimit,
+        incrementalOnly = incrementalOnly,
+    )
 }

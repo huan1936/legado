@@ -11,6 +11,7 @@ import io.legado.app.constant.AppPattern
 import io.legado.app.data.entities.BookSource
 import io.legado.app.data.entities.BookSourceCheckState
 import io.legado.app.data.entities.BookSourcePart
+import io.legado.app.help.source.LiveBookSourceSnapshot
 import io.legado.app.utils.cnCompare
 import io.legado.app.utils.splitNotBlank
 import kotlinx.coroutines.Dispatchers.IO
@@ -259,6 +260,15 @@ interface BookSourceDao {
 
     @Query("select * from book_sources_part where bookSourceUrl = :key")
     fun getBookSourcePart(key: String): BookSourcePart?
+
+    @Query(
+        """select b.bookSourceUrl, b.enabled, b.bookSourceType,
+        coalesce(c.sourceRevision, '') as sourceRevision
+        from book_sources b
+        left join book_source_check_states c on b.bookSourceUrl = c.bookSourceUrl
+        where b.bookSourceUrl in (:keys)"""
+    )
+    fun getLiveBookSourceSnapshots(keys: List<String>): List<LiveBookSourceSnapshot>
 
     @Query("select count(*) from book_sources")
     fun allCount(): Int

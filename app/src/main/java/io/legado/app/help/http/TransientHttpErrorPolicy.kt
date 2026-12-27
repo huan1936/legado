@@ -2,6 +2,7 @@ package io.legado.app.help.http
 
 import kotlinx.coroutines.currentCoroutineContext
 import okhttp3.Response
+import org.htmlunit.corejs.javascript.WrappedException
 import java.io.IOException
 import kotlin.coroutines.CoroutineContext
 
@@ -41,14 +42,25 @@ class TransientHttpStatusException(
     if (statusMessage.isNotBlank()) "HTTP $code $statusMessage" else "HTTP $code"
 )
 
-internal fun isTransientHttpErrorCode(code: Int): Boolean {
-    return code == 401 ||
-        code == 403 ||
-        code == 407 ||
-        code == 408 ||
-        code == 429 ||
-        code == 451 ||
-        code in 500..599
+internal fun isTransientHttpErrorCode(code: Int): Boolean = when (code) {
+    401, 403, 407, 408, 429, 451, in 500..599 -> true
+    else -> false
+}
+
+/**
+ * 穿透 Rhino [WrappedException] 与 [com.script.ScriptException] 等多层包装提取 [TransientHttpStatusException]。
+ */
+internal fun Throwable.findTransientHttpStatusException(): TransientHttpStatusException? {
+    var current: Throwable? = this
+    var depth = 0
+    while (current != null && depth < 16) {
+        if (current is TransientHttpStatusException) return current
+        val next = (current as? WrappedException)?.wrappedException ?: current.cause
+        if (next === current) break
+        current = next
+        depth++
+    }
+    return null
 }
 
 internal suspend fun checkTransientHttpError(response: StrResponse) {

@@ -24,34 +24,44 @@ data class SplitChapterAggregation(
 
 /**
  * 章节正文清洗管道（纯 JVM，无 Android 依赖）：
- * 1. HTML 标签与常见实体解码；
+ * 1. HTML 标签与常见命名/数字实体解码；
  * 2. 剥离前两行中与章节名高度重合的重复标题行；
- * 3. 过滤可扩展的常见防盗/站点广告提示行；
+ * 3. 过滤可扩展的常见防盗/站点广告及分页提示行；
  * 4. 繁转简（ChineseUtils.t2s）；
  * 5. 提取有效字符（汉字、字母、数字）统计有效字数。
  */
 object ContentNormalizer {
 
+    private val blockBreakTagRegex = Regex("<br\\b[^>]*>|</(?:p|div|li|h[1-6])>", RegexOption.IGNORE_CASE)
     private val htmlTagRegex = Regex("<[^>]+>")
+    private val numericHtmlEntityRegex = Regex("&#(?:[xX]([0-9a-fA-F]{1,6})|([0-9]{1,7}));")
     private val whitespaceRegex = Regex("[\\s\\u3000\\u00A0\\u200B-\\u200D\\uFEFF]+")
     private val urlLineRegex = Regex("https?://\\S+|www\\.[a-zA-Z0-9-]+\\.[a-zA-Z]{2,}", RegexOption.IGNORE_CASE)
 
     /**
-     * 独立整行分页/未完提示（如「本章未完，请点击下一页继续阅读」），不含句中换行分隔的正文。
+     * 独立整行分页/未完提示（如「本章未完，请点击下一页继续阅读」），不含句中标点分隔的正文。
      */
     private val standalonePaginationLineRegex = Regex(
-        "^[（(\\[【\\s]*(?:本章未完|本节未完|未完待续|精彩内容未完)[^。！？!\\n]{0,24}" +
-            "(?:下一页|下页|翻页|继续阅读|点击|精彩继续|敬请期待)[^。！？!\\n]{0,16}" +
+        "^[（(\\[【\\s]*(?:本章未完|本章尚未完结|本节未完|未完待续|精彩内容未完)[^。！？!?\\n]{0,24}" +
+            "(?:下一页|下页|翻页|继续阅读|点击|精彩继续|敬请期待)[^。！？!?\\n]{0,16}" +
+            "[。！!？?~…\\s]*[）)\\]】\\s]*$"
+    )
+
+    /**
+     * 无「本章未完」前缀的纯分页提示整行（如「第1/2页」「请翻页继续阅读」「点击下一页继续阅读」）。
+     */
+    private val barePaginationLineRegex = Regex(
+        "^[（(\\[【\\s]*(?:第\\s*\\d+\\s*/\\s*\\d+\\s*页|(?:请)?(?:点击)?(?:下一页|下页|翻页)(?:继续阅读)?)" +
             "[。！!？?~…\\s]*[）)\\]】\\s]*$"
     )
 
     val defaultAdPatterns: List<Regex> = listOf(
         // 行内分页/未完提示短语：连续吞并完整提示词组（不提前停在「点击」），同时保留同一行前后真正正文
         Regex(
-            "[（(\\[【]?(?:本章未完|本节未完|未完待续|精彩内容未完)" +
+            "[（(\\[【]?(?:本章未完|本章尚未完结|本节未完|未完待续|精彩内容未完)" +
                 "(?:[，,、：:；;“”\"'「」『』\\[\\]()（）\\s]*" +
                 "(?:请点击|点击|请翻页|翻页|请翻到|翻到|请跳转|跳转|请进入|进入|请继续阅读|继续阅读|" +
-                "下一页|下页|此处|这里|下方的?|上方的?|屏幕|页面|按钮|链接|精彩继续|后面更精彩|阅读后续|敬请期待|支持正版|无弹窗|免费阅读))+" +
+                "下一页|下页|此处|这里|下面的?|上面的?|下方的?|上方的?|屏幕|页面|按钮|链接|精彩继续|后面更精彩|阅读后续|敬请期待|支持正版|无弹窗|免费阅读))+" +
                 "[。！!？?~…]*[）)\\]】]?"
         ),
         Regex("^(?:请记住本站域名|最新章节请访问|手机版阅读网址|天才一秒记住|一秒记住).*"),
@@ -59,6 +69,24 @@ object ContentNormalizer {
         Regex("[（(](?:求月票|求订阅|求推荐票|求追读|求收藏|未完待续)[^）)]{0,20}[）)]$"),
         Regex("正在手打中,请稍等片刻.*"),
         Regex("内容更新后,请重新刷新页面.*"),
+    )
+
+    private val namedHtmlEntities: List<Pair<String, String>> = listOf(
+        "&nbsp;" to " ",
+        "&emsp;" to " ",
+        "&ensp;" to " ",
+        "&thinsp;" to " ",
+        "&mdash;" to "—",
+        "&ndash;" to "–",
+        "&hellip;" to "…",
+        "&ldquo;" to "“",
+        "&rdquo;" to "”",
+        "&lsquo;" to "‘",
+        "&rsquo;" to "’",
+        "&quot;" to "\"",
+        "&apos;" to "'",
+        "&lt;" to "<",
+        "&gt;" to ">",
     )
 
     fun safeToSimplified(text: String): String {
@@ -81,14 +109,30 @@ object ContentNormalizer {
 
     fun decodeBasicHtmlEntities(text: String): String {
         if (!text.contains('&')) return text
-        return text
-            .replace("&nbsp;", " ", ignoreCase = true)
-            .replace("&amp;", "&", ignoreCase = true)
-            .replace("&lt;", "<", ignoreCase = true)
-            .replace("&gt;", ">", ignoreCase = true)
-            .replace("&quot;", "\"", ignoreCase = true)
-            .replace("&#39;", "'")
-            .replace("&apos;", "'", ignoreCase = true)
+        var decoded = text
+        for ((entity, replacement) in namedHtmlEntities) {
+            if (decoded.contains(entity, ignoreCase = true)) {
+                decoded = decoded.replace(entity, replacement, ignoreCase = true)
+            }
+        }
+        if (decoded.contains("&#")) {
+            decoded = numericHtmlEntityRegex.replace(decoded) { match ->
+                val hex = match.groupValues[1]
+                val dec = match.groupValues[2]
+                val codePoint = if (hex.isNotEmpty()) hex.toIntOrNull(16) else dec.toIntOrNull(10)
+                if (codePoint != null && codePoint in 1..0x10FFFF && codePoint !in 0xD800..0xDFFF) {
+                    String(Character.toChars(codePoint))
+                } else {
+                    match.value
+                }
+            }
+        }
+        // &amp; 最后解码，防止把 &amp;lt; 二次解码成 <
+        return if (decoded.contains("&amp;", ignoreCase = true)) {
+            decoded.replace("&amp;", "&", ignoreCase = true)
+        } else {
+            decoded
+        }
     }
 
     fun extractEffectiveChars(text: String): String {
@@ -123,11 +167,7 @@ object ContentNormalizer {
 
         val strippedHtml = decodeBasicHtmlEntities(
             rawContent
-                .replace("<br>", "\n", ignoreCase = true)
-                .replace("<br/>", "\n", ignoreCase = true)
-                .replace("<br />", "\n", ignoreCase = true)
-                .replace("</p>", "\n", ignoreCase = true)
-                .replace("</div>", "\n", ignoreCase = true)
+                .replace(blockBreakTagRegex, "\n")
                 .replace(htmlTagRegex, "")
         )
 
@@ -250,6 +290,18 @@ object ContentNormalizer {
         return false
     }
 
+    private fun applyAdPatterns(text: String, adPatterns: List<Regex>): String {
+        if (standalonePaginationLineRegex.matches(text) || barePaginationLineRegex.matches(text)) {
+            return ""
+        }
+        var current = text
+        for (pattern in adPatterns) {
+            current = pattern.replace(current, "").trim()
+            if (current.isEmpty()) return ""
+        }
+        return current
+    }
+
     private fun stripAdFragments(
         line: String,
         adPatterns: List<Regex>,
@@ -258,29 +310,16 @@ object ContentNormalizer {
         val half = fullWidthToHalfWidth(line)
         val compact = whitespaceRegex.replace(half, " ").trim()
         if (compact.isEmpty()) return ""
-        // 整行是网址、站点广告或独立分页提示直接剔除
         if (urlLineRegex.containsMatchIn(compact) && compact.length < 80) {
             return ""
         }
-        if (standalonePaginationLineRegex.matches(compact)) {
-            return ""
-        }
-        var current = compact
-        for (pattern in adPatterns) {
-            current = pattern.replace(current, "").trim()
-            if (current.isEmpty()) return ""
-        }
+        val current = applyAdPatterns(compact, adPatterns)
+        if (current.isEmpty()) return ""
         // 兼容繁体及简繁混排防盗/站点占位行与分页提示（对原始 compact 的简体副本整体校验，防止混排被半截剥离）
         val simplifiedCompact = toSimplified(compact)
         if (simplifiedCompact != compact) {
-            if (standalonePaginationLineRegex.matches(simplifiedCompact)) {
-                return ""
-            }
-            var simplifiedCurrent = simplifiedCompact
-            for (pattern in adPatterns) {
-                simplifiedCurrent = pattern.replace(simplifiedCurrent, "").trim()
-                if (simplifiedCurrent.isEmpty()) return ""
-            }
+            val simplifiedCurrent = applyAdPatterns(simplifiedCompact, adPatterns)
+            if (simplifiedCurrent.isEmpty()) return ""
             if (simplifiedCurrent != simplifiedCompact && simplifiedCurrent.length < current.length) {
                 return simplifiedCurrent
             }

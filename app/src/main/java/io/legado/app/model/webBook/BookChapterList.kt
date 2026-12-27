@@ -11,6 +11,7 @@ import io.legado.app.data.entities.BookSource
 import io.legado.app.data.entities.rule.TocRule
 import io.legado.app.exception.NoStackTraceException
 import io.legado.app.exception.TocEmptyException
+import io.legado.app.help.http.FailOnTransientHttpError
 import io.legado.app.help.http.checkTransientHttpError
 import io.legado.app.help.http.resolveSubRequestConcurrency
 import io.legado.app.help.book.ContentProcessor
@@ -81,7 +82,8 @@ object BookChapterList {
                     )
                     val res = analyzeUrl.getStrResponseAwait() //控制并发访问
                     checkTransientHttpError(res)
-                    res.body?.let { nextBody ->
+                    val nextBody = res.body
+                    if (nextBody != null) {
                         chapterData = analyzeChapterList(
                             book, nextUrl, nextUrl,
                             nextBody, tocRule, listRule, bookSource,
@@ -89,6 +91,8 @@ object BookChapterList {
                         )
                         nextUrl = chapterData.second.firstOrNull() ?: ""
                         chapterList.addAll(chapterData.first)
+                    } else if (currentCoroutineContext()[FailOnTransientHttpError] != null) {
+                        throw NoStackTraceException("目录分页内容为空")
                     }
                 }
                 Debug.log(bookSource.bookSourceUrl, "◇目录总页数:${nextUrlList.size}")

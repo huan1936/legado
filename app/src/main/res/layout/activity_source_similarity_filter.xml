@@ -417,158 +417,64 @@
 
                 <io.legado.app.ui.widget.text.StrokeTextView
                     android:id="@+id/chip_all"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_marginEnd="6dp"
-                    android:paddingStart="10dp"
-                    android:paddingTop="5dp"
-                    android:paddingEnd="10dp"
-                    android:paddingBottom="5dp"
-                    android:text="全部"
-                    android:textSize="12sp"
-                    app:radius="14dp" />
+                    style="@style/SimilarityFilterChip"
+                    android:text="全部" />
 
                 <io.legado.app.ui.widget.text.StrokeTextView
                     android:id="@+id/chip_recommend_keep"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_marginEnd="6dp"
-                    android:paddingStart="10dp"
-                    android:paddingTop="5dp"
-                    android:paddingEnd="10dp"
-                    android:paddingBottom="5dp"
-                    android:text="@string/similarity_filter_group_keep"
-                    android:textSize="12sp"
-                    app:radius="14dp" />
+                    style="@style/SimilarityFilterChip"
+                    android:text="@string/similarity_filter_group_keep" />
 
                 <io.legado.app.ui.widget.text.StrokeTextView
                     android:id="@+id/chip_recommend_disable"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_marginEnd="6dp"
-                    android:paddingStart="10dp"
-                    android:paddingTop="5dp"
-                    android:paddingEnd="10dp"
-                    android:paddingBottom="5dp"
-                    android:text="@string/similarity_filter_group_disable"
-                    android:textSize="12sp"
-                    app:radius="14dp" />
+                    style="@style/SimilarityFilterChip"
+                    android:text="@string/similarity_filter_group_disable" />
 
                 <io.legado.app.ui.widget.text.StrokeTextView
                     android:id="@+id/chip_needs_review"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_marginEnd="6dp"
-                    android:paddingStart="10dp"
-                    android:paddingTop="5dp"
-                    android:paddingEnd="10dp"
-                    android:paddingBottom="5dp"
-                    android:text="@string/similarity_filter_group_review"
-                    android:textSize="12sp"
-                    app:radius="14dp" />
+                    style="@style/SimilarityFilterChip"
+                    android:text="@string/similarity_filter_group_review" />
 
                 <io.legado.app.ui.widget.text.StrokeTextView
                     android:id="@+id/chip_content_mismatch"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_marginEnd="6dp"
-                    android:paddingStart="10dp"
-                    android:paddingTop="5dp"
-                    android:paddingEnd="10dp"
-                    android:paddingBottom="5dp"
-                    android:text="@string/similarity_filter_group_mismatch"
-                    android:textSize="12sp"
-                    app:radius="14dp" />
+                    style="@style/SimilarityFilterChip"
+                    android:text="@string/similarity_filter_group_mismatch" />
 
                 <io.legado.app.ui.widget.text.StrokeTextView
                     android:id="@+id/chip_passed"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_marginEnd="6dp"
-                    android:paddingStart="10dp"
-                    android:paddingTop="5dp"
-                    android:paddingEnd="10dp"
-                    android:paddingBottom="5dp"
-                    android:text="通过"
-                    android:textSize="12sp"
-                    app:radius="14dp" />
+                    style="@style/SimilarityFilterChip"
+                    android:text="通过" />
 
                 <io.legado.app.ui.widget.text.StrokeTextView
                     android:id="@+id/chip_book_not_found"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_marginEnd="6dp"
-                    android:paddingStart="10dp"
-                    android:paddingTop="5dp"
-                    android:paddingEnd="10dp"
-                    android:paddingBottom="5dp"
-                    android:text="搜不到书"
-                    android:textSize="12sp"
-                    app:radius="14dp" />
+                    style="@style/SimilarityFilterChip"
+                    android:text="搜不到书" />
 
                 <io.legado.app.ui.widget.text.StrokeTextView
                     android:id="@+id/chip_chapter_not_found"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_marginEnd="6dp"
-                    android:paddingStart="10dp"
-                    android:paddingTop="5dp"
-                    android:paddingEnd="10dp"
-                    android:paddingBottom="5dp"
-                    android:text="找不到章"
-                    android:textSize="12sp"
-                    app:radius="14dp" />
+                    style="@style/SimilarityFilterChip"
+                    android:text="找不到章" />
 
                 <io.legado.app.ui.widget.text.StrokeTextView
                     android:id="@+id/chip_length_mismatch"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_marginEnd="6dp"
-                    android:paddingStart="10dp"
-                    android:paddingTop="5dp"
-                    android:paddingEnd="10dp"
-                    android:paddingBottom="5dp"
-                    android:text="字数不符"
-                    android:textSize="12sp"
-                    app:radius="14dp" />
+                    style="@style/SimilarityFilterChip"
+                    android:text="字数不符" />
 
                 <io.legado.app.ui.widget.text.StrokeTextView
                     android:id="@+id/chip_low_similarity"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_marginEnd="6dp"
-                    android:paddingStart="10dp"
-                    android:paddingTop="5dp"
-                    android:paddingEnd="10dp"
-                    android:paddingBottom="5dp"
-                    android:text="相似度低"
-                    android:textSize="12sp"
-                    app:radius="14dp" />
+                    style="@style/SimilarityFilterChip"
+                    android:text="相似度低" />
 
                 <io.legado.app.ui.widget.text.StrokeTextView
                     android:id="@+id/chip_network_error"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_marginEnd="6dp"
-                    android:paddingStart="10dp"
-                    android:paddingTop="5dp"
-                    android:paddingEnd="10dp"
-                    android:paddingBottom="5dp"
-                    android:text="超时/异常"
-                    android:textSize="12sp"
-                    app:radius="14dp" />
+                    style="@style/SimilarityFilterChip"
+                    android:text="超时/异常" />
 
                 <io.legado.app.ui.widget.text.StrokeTextView
                     android:id="@+id/chip_unsupported"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:paddingStart="10dp"
-                    android:paddingTop="5dp"
-                    android:paddingEnd="10dp"
-                    android:paddingBottom="5dp"
-                    android:text="无搜索"
-                    android:textSize="12sp"
-                    app:radius="14dp" />
+                    style="@style/SimilarityFilterChip"
+                    android:layout_marginEnd="0dp"
+                    android:text="无搜索" />
 
             </LinearLayout>
         </HorizontalScrollView>

@@ -293,4 +293,17 @@ class TransientHttpErrorPolicyTest {
             singleThread.close()
         }
     }
+
+    @Test
+    fun `findTransientHttpStatusException unwraps Rhino WrappedException and ScriptException chains`() {
+        val root = TransientHttpStatusException(403, "http://127.0.0.1/search", "Forbidden")
+        val rhinoWrapped = org.htmlunit.corejs.javascript.WrappedException(root)
+        val scriptWrapped = com.script.ScriptException("script failed").apply { initCause(rhinoWrapped) }
+        val unwrapped = scriptWrapped.findTransientHttpStatusException()
+        assertEquals(403, unwrapped?.code)
+        assertEquals("http://127.0.0.1/search", unwrapped?.url)
+
+        val unrelated = IllegalStateException("plain error")
+        assertEquals(null, unrelated.findTransientHttpStatusException())
+    }
 }

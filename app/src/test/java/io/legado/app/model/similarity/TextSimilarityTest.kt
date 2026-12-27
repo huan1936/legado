@@ -500,5 +500,52 @@ class TextSimilarityTest {
         assertTrue(splitPrompt.hasEmptySplitPart)
         assertEquals(listOf("第2章 归途(2/2)"), splitPrompt.emptyCleanPartTitles)
         assertEquals(part1Text.length, splitPrompt.combinedClean.length)
+
+        // ASCII 问号后的正常正文不得被整行分页正则误删
+        val questionProse = ContentNormalizer.normalize(
+            "未完待续？他心里想着下一页的剧情。",
+            toSimplified = { it },
+        )
+        assertEquals("未完待续他心里想着下一页的剧情", questionProse.cleanText)
+
+        // 无「本章未完」前缀的纯分页提示整行与「下面」「本章尚未完结」变体应清空
+        assertEquals("", ContentNormalizer.normalize("第1/2页", toSimplified = { it }).cleanText)
+        assertEquals("", ContentNormalizer.normalize("请翻页继续阅读", toSimplified = { it }).cleanText)
+        assertEquals(
+            "青石河谷夜色渐深",
+            ContentNormalizer.normalize(
+                "青石河谷夜色渐深。（本章尚未完结，点击下面下一页继续阅读）",
+                toSimplified = { it },
+            ).cleanText,
+        )
+    }
+
+    @Test
+    fun `html entity decoding strips emsp hellip numeric entities and handles br variants without double decoding amp`() {
+        val html = "第1章 起始<br class=\"sep\">&emsp;&emsp;青石河谷&mdash;雨夜&hellip;&#12288;&#x3000;&ldquo;守城&rdquo;&amp;lt;tag&amp;gt;"
+        val normalized = ContentNormalizer.normalize(
+            rawContent = html,
+            chapterTitle = "第1章 起始",
+            toSimplified = { it },
+        )
+        assertFalse(normalized.cleanText.contains("emsp"))
+        assertFalse(normalized.cleanText.contains("mdash"))
+        assertFalse(normalized.cleanText.contains("hellip"))
+        assertFalse(normalized.cleanText.contains("ldquo"))
+        assertEquals("青石河谷雨夜守城lttaggt", normalized.cleanText)
+        assertTrue(normalized.bodyWithoutTitle.contains("&lt;tag&gt;"))
+    }
+
+    @Test
+    fun `short candidate aligns shingle width with benchmark when length ratio allows`() {
+        val eval = TextSimilarity.evaluate(
+            benchmarkCleanText = "青石河谷中部偏南是青石河与支流交汇之处",
+            candidateCleanText = "青石",
+            minLengthRatio = 0.05f,
+            maxLengthRatio = 2.0f,
+            minSimilarity = 0.10f,
+        )
+        assertTrue("1-2 字短候选应与基准统一 1-gram 避免恒 0", eval.containment > 0.99f)
+        assertTrue(eval.similarity > 0f)
     }
 }

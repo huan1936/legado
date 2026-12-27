@@ -8,6 +8,7 @@ import com.script.rhino.RhinoScriptEngine
 import io.legado.app.constant.AppLog
 import io.legado.app.exception.NoStackTraceException
 import io.legado.app.help.http.TaskCookieStore
+import io.legado.app.help.http.checkTransientHttpError
 import io.legado.app.help.http.newCallStrResponse
 import io.legado.app.help.http.okHttpClient
 import io.legado.app.utils.ACache
@@ -26,7 +27,9 @@ import java.io.File
 import java.lang.ref.WeakReference
 import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.coroutines.ContinuationInterceptor
 import kotlin.coroutines.CoroutineContext
+import kotlin.coroutines.EmptyCoroutineContext
 
 object SharedJsScope {
 
@@ -264,10 +267,14 @@ object SharedJsScope {
                     val fileName = MD5Utils.md5Encode(value)
                     var js = aCache.getAsString(fileName)
                     if (js == null) {
-                        js = runBlocking {
-                            okHttpClient.newCallStrResponse {
+                        val blockingContext = (coroutineContext ?: EmptyCoroutineContext)
+                            .minusKey(ContinuationInterceptor)
+                        js = runBlocking(blockingContext) {
+                            val res = okHttpClient.newCallStrResponse {
                                 url(value)
-                            }.body
+                            }
+                            checkTransientHttpError(res)
+                            res.body
                         }
                         if (js != null) {
                             aCache.put(fileName, js)

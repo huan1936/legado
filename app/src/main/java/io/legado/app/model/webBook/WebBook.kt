@@ -13,6 +13,7 @@ import io.legado.app.help.book.removeAllBookType
 import io.legado.app.help.coroutine.Coroutine
 import io.legado.app.help.http.StrResponse
 import io.legado.app.help.http.checkTransientHttpError
+import io.legado.app.help.http.findTransientHttpStatusException
 import io.legado.app.help.source.getBookType
 import io.legado.app.help.source.SuppressSourceNavigation
 import io.legado.app.model.Debug
@@ -22,6 +23,7 @@ import io.legado.app.model.analyzeRule.AnalyzeUrl
 import io.legado.app.model.analyzeRule.RuleData
 import io.legado.app.model.jsSource.JsSourceBook
 import io.legado.app.ui.main.explore.ExploreAdapter.Companion.exploreInfoMapList
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -85,6 +87,7 @@ object WebBook {
                 }
             }
         }.getOrElse { throwable ->
+            if (throwable is CancellationException || throwable.findTransientHttpStatusException() != null) throw throwable
             if (!checkJs.isNullOrBlank()) {
                 val errResponse = analyzeUrl.getErrStrResponse(throwable)
                 try {
@@ -160,6 +163,7 @@ object WebBook {
                 }
             }
         }.getOrElse { throwable ->
+            if (throwable is CancellationException || throwable.findTransientHttpStatusException() != null) throw throwable
             if (!checkJs.isNullOrBlank()) {
                 val errResponse = analyzeUrl.getErrStrResponse(throwable)
                 try {
@@ -238,6 +242,7 @@ object WebBook {
                     }
                 }
             }.getOrElse { throwable ->
+                if (throwable is CancellationException || throwable.findTransientHttpStatusException() != null) throw throwable
                 if (!checkJs.isNullOrBlank()) {
                     val errResponse = analyzeUrl.getErrStrResponse(throwable)
                     try {
@@ -339,6 +344,7 @@ object WebBook {
                         }
                     }
                 }.getOrElse { throwable ->
+                    if (throwable is CancellationException || throwable.findTransientHttpStatusException() != null) throw throwable
                     if (!checkJs.isNullOrBlank()) {
                         val errResponse = analyzeUrl.getErrStrResponse(throwable)
                         try {
@@ -470,6 +476,7 @@ object WebBook {
                     }
                 }
             }.getOrElse { throwable ->
+                if (throwable is CancellationException || throwable.findTransientHttpStatusException() != null) throw throwable
                 if (!checkJs.isNullOrBlank()) {
                     val errResponse = analyzeUrl.getErrStrResponse(throwable)
                     try {

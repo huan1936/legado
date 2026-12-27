@@ -17,10 +17,3 @@ fun SimilarityFilterStatus.labelRes(): Int = when (this) {
 }
 
 fun SimilarityFilterStatus.label(context: Context): String = context.getString(labelRes())
-
-fun resolveSimilarityStatusLabel(context: Context, reasonOrDetail: String): String {
-    val trimmed = reasonOrDetail.trim()
-    if (trimmed.isEmpty()) return ""
-    val matched = SimilarityFilterStatus.entries.firstOrNull { it.name == trimmed }
-    return matched?.label(context) ?: trimmed
-}
